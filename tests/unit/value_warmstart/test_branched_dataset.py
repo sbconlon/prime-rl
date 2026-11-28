@@ -119,3 +119,87 @@ def test_min_p_accept_drops_weakly_accepted_branches(tmp_path):
     assert ds.n_dropped_low_p == 1
     assert ds.provenance == ["trunk", "branch"]
     assert ds.n_root_targets == 1
+
+
+# ---------------------------------------------------------------------------
+# Round 1: several record files; the forced step only
+# ---------------------------------------------------------------------------
+
+
+def test_root_only_labels_the_forced_step():
+    from prime_rl.value_warmstart.targets import build_warmstart_samples
+
+    kw = dict(episodic_reward=1.0, is_terminal=True, label_from_dp=1, root_dp=1)
+    (every,) = build_warmstart_samples([_sample(4)], **kw)
+    assert [t.response_start for t in every.decision_point_targets] == [2, 4, 6]
+    (forced,) = build_warmstart_samples([_sample(4)], **kw, root_only=True)
+    (t,) = forced.decision_point_targets
+    assert (t.response_start, t.q_plus_target, t.v_weight, t.q_weight) == (2, 1.0, 0.0, 1.0)
+    # a trunk has no forced step: root_only changes nothing
+    (trunk,) = build_warmstart_samples([_sample(4)], episodic_reward=1.0, is_terminal=True, root_only=True)
+    assert len(trunk.decision_point_targets) == 4
+    # a forced step in a later sample: the earlier sample comes out empty, as before
+    first, second = build_warmstart_samples(
+        [_sample(2), _sample(2)], episodic_reward=0.0, is_terminal=True, label_from_dp=2, root_dp=2, root_only=True
+    )
+    assert first.decision_point_targets == [] and len(second.decision_point_targets) == 1
+
+
+def test_forced_step_only_keeps_one_target_per_forced_episode(tmp_path):
+    old, new = tmp_path / "old.msgpack", tmp_path / "new.msgpack"
+    _write(old, [_trunk("g1"), _branch("g1", 1, 0.0)])
+    _write(new, [_trunk("g2"), _branch("g2", 1, 1.0, bid="a"), _branch("g2", 2, 0.0, split=True, bid="b")])
+
+    ds = BranchedDataset(old, extra=[(new, True)])
+    n_targets = [len(ds[i].decision_point_targets) for i in range(len(ds))]
+    # old file, every turn: trunk 4 targets, branch from its root on (turns 1..3)
+    # new file, forced step only: trunk 4 targets, each forced episode exactly one
+    assert n_targets == [4, 3, 4, 1, 1]
+    assert ds.provenance == ["trunk", "branch", "trunk", "branch", "branch"]
+    forced = ds[3].decision_point_targets[0]
+    assert (forced.q_plus_target, forced.v_weight) == (1.0, 0.0)
+    assert ds.sources == [
+        {"path": str(old), "forced_step_only": False, "records": 2, "samples": 2, "root_targets": 1},
+        {"path": str(new), "forced_step_only": True, "records": 3, "samples": 3, "root_targets": 2},
+    ]
+    assert ds.n_records == 5 and ds.n_root_targets == 3 and ds.n_dropped_empty == 1
+
+    # the same new file read with every turn: more targets, same episodes
+    both = BranchedDataset(old, extra=[(new, False)])
+    assert [len(both[i].decision_point_targets) for i in range(len(both))] == [4, 3, 4, 3, 2]
+    # the option on the main file
+    main = BranchedDataset(new, forced_step_only=True)
+    assert [len(main[i].decision_point_targets) for i in range(len(main))] == [4, 1, 1]
+    # one file, no options: as before, with one source row
+    plain = BranchedDataset(old)
+    assert len(plain.sources) == 1 and plain.sources[0]["samples"] == 2
+
+
+def test_held_out_games_stay_out_of_every_file(tmp_path):
+    old, new = tmp_path / "old.msgpack", tmp_path / "new.msgpack"
+    _write(old, [_trunk("g1"), _trunk("h1", holdout=True)])
+    _write(new, [_trunk("g2"), _trunk("h2"), _branch("h2", 1, 1.0)])
+    ds = BranchedDataset(old, holdout_ids={"h2"}, extra=[(new, True)])
+    assert len(ds) == 2 and ds.holdout_game_ids == {"h1", "h2"}
+    assert [s["samples"] for s in ds.sources] == [1, 1]
+
+
+def test_trainer_config_passes_the_files_to_the_dataset(tmp_path):
+    from types import SimpleNamespace
+
+    import pytest
+
+    from prime_rl.configs.value_warmstart import WarmStartDataConfig
+    from prime_rl.value_warmstart.train import _load_dataset
+
+    old, new = tmp_path / "old.msgpack", tmp_path / "new.msgpack"
+    _write(old, [_trunk("g1"), _branch("g1", 1, 0.0)])
+    _write(new, [_trunk("g2"), _branch("g2", 1, 1.0)])
+    data = WarmStartDataConfig(path=old, kind="branched", extra=[{"path": new, "forced_step_only": True}])
+    ds, provenance, holdout = _load_dataset(SimpleNamespace(data=data))
+    assert [len(ds[i].decision_point_targets) for i in range(len(ds))] == [4, 3, 4, 1]
+    assert provenance == ["trunk", "branch", "trunk", "branch"] and holdout == []
+    with pytest.raises(ValueError, match="kind = 'branched'"):
+        WarmStartDataConfig(path=old, extra=[{"path": new}])
+    with pytest.raises(ValueError, match="kind = 'branched'"):
+        WarmStartDataConfig(path=old, forced_step_only=True)

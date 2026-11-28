@@ -96,6 +96,16 @@ class CollectConfig(BaseConfig):
     ] = LogConfig()
 
 
+class ExtraDataConfig(BaseConfig):
+    """One more branch-collect records file for the warm-start loop."""
+
+    path: Annotated[Path, Field(description="records.msgpack of a branch collect (or its packed copy).")]
+    forced_step_only: Annotated[
+        bool,
+        Field(description="From each forced episode of this file keep only the forced step's target."),
+    ] = False
+
+
 class WarmStartDataConfig(BaseConfig):
     """Where the Phase-2 dataset lives + batch shape for the warm-start loop."""
 
@@ -144,6 +154,31 @@ class WarmStartDataConfig(BaseConfig):
             ),
         ),
     ] = None
+    forced_step_only: Annotated[
+        bool,
+        Field(
+            description=(
+                "Branched only: from each forced episode of `path` keep only the forced step's target "
+                "(Q+ of the forced action); the turns of ordinary play after it get none. Trunks keep every turn."
+            )
+        ),
+    ] = False
+    extra: Annotated[
+        list[ExtraDataConfig],
+        Field(
+            description=(
+                "Branched only: further record files, read after `path`, each with its own forced_step_only "
+                "(plan bulletproof-warm-start: a round trains on everything collected so far). The held-out "
+                "contrast pairs of the milestones still come from `path` alone."
+            )
+        ),
+    ] = []
+
+    @model_validator(mode="after")
+    def _branched_options(self) -> "WarmStartDataConfig":
+        if self.kind != "branched" and (self.extra or self.forced_step_only):
+            raise ValueError("extra and forced_step_only need kind = 'branched'")
+        return self
 
 
 class WarmStartTrainConfig(BaseConfig):
@@ -478,6 +513,32 @@ class BranchCollectConfig(CollectConfig):
             ),
         ),
     ] = None
+    game_stride: Annotated[
+        int,
+        Field(
+            ge=1,
+            description=(
+                "Play every Nth game of the slice (1 = every game). With game_stride=4, four collects with "
+                "game_offset 0..3 split the slice into four parts that each span the whole dataset order."
+            ),
+        ),
+    ] = 1
+    game_offset: Annotated[
+        int,
+        Field(
+            ge=0, description="Which of the game_stride interleaved parts this collect plays (0 .. game_stride - 1)."
+        ),
+    ] = 0
+    roots_before_drop: Annotated[
+        bool,
+        Field(
+            description=(
+                "Place roots only on turns before the trunk's first context-window drop, where the task "
+                "statement is still in the context (plan bulletproof-warm-start, Round 1). A trunk whose "
+                "window never drops is not affected."
+            )
+        ),
+    ] = False
     allowed_ids_path: Annotated[
         Path | None,
         Field(
@@ -519,6 +580,8 @@ class BranchCollectConfig(CollectConfig):
             raise ValueError("all_actions needs allocation = 'stratified' or 'even'")
         if self.game_end is not None and self.game_end <= self.game_start:
             raise ValueError("game_end must be > game_start")
+        if self.game_offset >= self.game_stride:
+            raise ValueError("game_offset must be < game_stride")
         if self.replays_extra > 0 and not self.all_actions:
             raise ValueError("replays_extra needs all_actions (the played action must be among the forced ones)")
         if self.replays > self.max_branches_per_game:

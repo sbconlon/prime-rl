@@ -55,6 +55,12 @@ class BranchedDataset:
 
     `provenance[i]` is "trunk" or "branch" for sample i (per-provenance loss
     logging in warmstart-train); `n_root_targets` counts forced roots kept.
+
+    Several record files (plan bulletproof-warm-start, the data rounds): `extra`
+    lists further files as (path, forced_step_only), read after `path`. With
+    forced_step_only a forced episode gives one target, the forced step, and the
+    turns after it none; trunks keep every turn. `sources` has one row per file
+    with what it contributed.
     """
 
     def __init__(
@@ -66,6 +72,8 @@ class BranchedDataset:
         holdout_ids: set[str] | None = None,
         include_holdout: bool = False,
         min_p_accept: float | None = None,
+        forced_step_only: bool = False,
+        extra: list[tuple[Path, bool]] | tuple = (),
     ):
         holdout_ids = set(holdout_ids or ())
         self._samples: list[AdvantageTrainingSample] = []
@@ -77,6 +85,39 @@ class BranchedDataset:
         self.n_dropped_empty = 0
         # branch records dropped by min_p_accept (weakly accepted forced roots, D-17)
         self.n_dropped_low_p = 0
+        self.sources: list[dict] = []
+        for src_path, root_only in [(path, forced_step_only), *extra]:
+            before = (self.n_records, len(self._samples), self.n_root_targets)
+            self._read(
+                Path(src_path),
+                root_only=bool(root_only),
+                gamma=gamma,
+                n_step=n_step,
+                holdout_ids=holdout_ids,
+                include_holdout=include_holdout,
+                min_p_accept=min_p_accept,
+            )
+            self.sources.append(
+                {
+                    "path": str(src_path),
+                    "forced_step_only": bool(root_only),
+                    "records": self.n_records - before[0],
+                    "samples": len(self._samples) - before[1],
+                    "root_targets": self.n_root_targets - before[2],
+                }
+            )
+
+    def _read(
+        self,
+        path: Path,
+        *,
+        root_only: bool,
+        gamma: float,
+        n_step: int | None,
+        holdout_ids: set[str],
+        include_holdout: bool,
+        min_p_accept: float | None,
+    ) -> None:
         for record in read_branch_records(path):
             self.n_records += 1
             is_holdout = bool(record.holdout) or record.game_id in holdout_ids
@@ -101,6 +142,7 @@ class BranchedDataset:
                 n_step=n_step,
                 label_from_dp=record.label_from_dp,
                 root_dp=record.root_dp,
+                root_only=root_only,
             )
             prov = "branch" if record.root_forced else "trunk"
             if record.root_forced and record.root_dp is not None:

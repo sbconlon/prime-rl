@@ -88,6 +88,8 @@ def _load_dataset(config: WarmStartTrainConfig):
             holdout_ids=_load_holdout_ids(config.data.holdout_ids_path),
             include_holdout=config.data.include_holdout,
             min_p_accept=config.data.min_p_accept,
+            forced_step_only=config.data.forced_step_only,
+            extra=[(e.path, e.forced_step_only) for e in config.data.extra],
         )
         return ds, list(ds.provenance), sorted(ds.holdout_game_ids)
     ds = WarmStartDataset(config.data.path)
@@ -258,6 +260,12 @@ def train(
     if config.data.kind == "branched":
         summary["n_root_targets"] = dataset.n_root_targets
         summary["n_dropped_empty_samples"] = dataset.n_dropped_empty
+        summary["dataset_sources"] = dataset.sources
+        for src in dataset.sources:
+            logger.info(
+                f"  {src['path']}: {src['records']} records -> {src['samples']} samples, "
+                f"{src['root_targets']} forced steps" + (" (forced step only)" if src["forced_step_only"] else "")
+            )
     summary_path = Path(config.output_dir) / "summary.json"
     if start_epoch > 0 and summary_path.exists():
         # keep the completed epochs' records so summary.json stays cumulative

@@ -27,6 +27,7 @@ def build_warmstart_samples(
     label_from_dp: int = 0,
     root_dp: int | None = None,
     root_v_weight: float = 0.0,
+    root_only: bool = False,
 ) -> list[AdvantageTrainingSample]:
     """One rollout's TrainingSamples -> warm-start AdvantageTrainingSamples.
 
@@ -45,6 +46,11 @@ def build_warmstart_samples(
     single-action output exactly. One output sample per input sample always; a
     sample whose decision points all precede label_from_dp is emitted with an
     empty decision_point_targets list.
+
+    `root_only` (plan bulletproof-warm-start, Round 1: "the forced step only"): for
+    a record with a root_dp, the forced step is the only decision point that gets a
+    target; the turns of ordinary play after it get none. A record without a
+    root_dp (a trunk) is not affected.
     """
     for s in samples:
         if s.decision_points is None:
@@ -86,7 +92,10 @@ def build_warmstart_samples(
     for s, returns in zip(samples, per_sample_returns):
         targets: list[DecisionPointTarget] = []
         for dp, g_k in zip(s.decision_points, returns):
-            if joint_idx >= label_from_dp:
+            wanted = joint_idx >= label_from_dp
+            if root_only and root_dp is not None:
+                wanted = joint_idx == root_dp
+            if wanted:
                 v_weight = root_v_weight if joint_idx == root_dp else 1.0
                 targets.append(
                     DecisionPointTarget(

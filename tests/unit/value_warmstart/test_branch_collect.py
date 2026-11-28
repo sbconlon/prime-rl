@@ -826,3 +826,82 @@ def test_removing_a_done_marker_discards_that_game(tmp_path):
     out = bc.drop_unfinished_games(tmp_path)
     assert out["dropped"] == 2 and out["dropped_games"] == ["g2"]
     assert [r.game_id for r in read_branch_records(tmp_path / "records.msgpack")] == ["g1"]
+
+
+# ---------------------------------------------------------------------------
+# Round 1: every Nth game; roots only before the first window drop
+# ---------------------------------------------------------------------------
+
+
+def test_stride_splits_the_slice_into_interleaved_parts(tmp_path):
+    parts = [[i for i in range(10) if bc.in_slice(i, 0, 8, 4, off)] for off in range(4)]
+    assert parts == [[0, 4], [1, 5], [2, 6], [3, 7]]
+    # the stride counts from game_start, and the default is every game
+    assert [i for i in range(10) if bc.in_slice(i, 1, 7, 2, 1)] == [2, 4, 6]
+    assert [i for i in range(5) if bc.in_slice(i, 1, 4)] == [1, 2, 3]
+    inputs = [_gold_example(i) for i in range(8)]
+    assert bc.slice_game_ids(inputs, 0, None, 4, 1) == ["pps-x__trial_1", "pps-x__trial_5"]
+    # the guards read the same part: game 3 is denied, and only offset 3 plays it
+    held = tmp_path / "holdout.json"
+    held.write_text(json.dumps({"game_ids": ["pps-x__trial_3"]}))
+    bc.check_denied_games(inputs, 0, held, None, 4, 0)
+    with pytest.raises(ValueError, match=r"1 of the 2 game\(s\).*pps-x__trial_3"):
+        bc.check_denied_games(inputs, 0, held, None, 4, 3)
+    with pytest.raises(ValueError, match="game_offset"):
+        _cfg(tmp_path, game_stride=4, game_offset=4)
+    assert _cfg(tmp_path, game_stride=4, game_offset=3).game_offset == 3
+
+
+def test_stride_drives_which_games_are_played(tmp_path, monkeypatch):
+    _install_fakes(monkeypatch, {})
+    cfg = _cfg(tmp_path, roots_per_trunk=1, game_stride=2, game_offset=1)
+    ctx = _make_ctx(tmp_path, cfg, _FakeNodeEnv(own=["go to desk 1", "open drawer 1"]), n_games=4)
+    for i in range(4):
+        asyncio.run(bc.collect_game(ctx, i, _gold_example(i)))
+    assert {r.game_id for r in ctx.writer.records} == {"pps-x__trial_1", "pps-x__trial_3"}
+
+
+def _drop_after(monkeypatch, n_before):
+    """The trunk's window drops once, after `n_before` turns: two samples."""
+
+    def fake_interleave(output):
+        n = len(output["trajectory"])
+        if "info" in output and n_before is not None:  # the trunk
+            return [_sample(n_before), _sample(n - n_before)]
+        return [_sample(n)]
+
+    monkeypatch.setattr(bc, "interleave_rollout", fake_interleave)
+
+
+def test_first_drop_turn():
+    assert bc.first_drop_turn([_sample(5)]) is None
+    assert bc.first_drop_turn([_sample(2), _sample(3)]) == 2
+    assert bc.first_drop_turn([_sample(3), _sample(1), _sample(1)]) == 3
+
+
+def test_roots_before_drop_label_only_turns_with_the_task_in_context(tmp_path, monkeypatch):
+    kw = dict(allocation="even", roots_per_trunk=10, branches_per_root=1, n_uniform=0)
+    node_env = _FakeNodeEnv(own=["go to desk 1", "open drawer 1"])
+
+    def roots(sub, n_before, **extra):
+        d = tmp_path / sub
+        d.mkdir()
+        _install_fakes(monkeypatch, {})
+        _drop_after(monkeypatch, n_before)
+        ctx = _make_ctx(d, _cfg(d, **kw, **extra), node_env)
+        asyncio.run(bc.collect_game(ctx, 0, _gold_example(0)))
+        marker = json.loads(next((d / "done").glob("*.json")).read_text())
+        return sorted(r.root_turn for r in ctx.writer.records if r.root_forced), marker
+
+    # the fake trunk has 5 turns; the window drops after turn 1
+    got, marker = roots("on", 2, roots_before_drop=True)
+    assert got == [0, 1] and marker["first_drop_turn"] == 2 and marker["T"] == 5
+    # without the option every turn but the last is a root, and the marker still says where the drop was
+    got, marker = roots("off", 2)
+    assert got == [0, 1, 2, 3] and marker["first_drop_turn"] == 2
+    # a trunk whose window never drops is not affected
+    got, marker = roots("never", None, roots_before_drop=True)
+    assert got == [0, 1, 2, 3] and marker["first_drop_turn"] is None
+    # a drop at the last turn leaves every earlier turn
+    got, _ = roots("late", 4, roots_before_drop=True)
+    assert got == [0, 1, 2, 3]

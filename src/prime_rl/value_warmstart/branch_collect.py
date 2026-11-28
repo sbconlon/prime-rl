@@ -25,6 +25,11 @@ every admissible action at a root, the played one included; `replays` runs each
 (root, action) several times; `game_start` skips the first games of the dataset
 order (to collect only the held-out ones); `replays_extra` gives the played action
 and every action that did better in the first pass more episodes.
+
+Round 1 options (same plan): `roots_before_drop` places roots only on the turns
+before the trunk's first context-window drop (the task statement is still in the
+context there); `game_stride` / `game_offset` play every Nth game of the slice, so
+several collects each span the whole dataset order.
 """
 
 from __future__ import annotations
@@ -466,18 +471,36 @@ def drop_unfinished_games(out_dir: Path, logger=None) -> dict:
     return result
 
 
-def in_slice(idx: int, game_start: int = 0, game_end: int | None = None) -> bool:
-    """Is index idx of the dataset order inside this collect's slice [game_start, game_end)?"""
-    return idx >= game_start and (game_end is None or idx < game_end)
+def in_slice(
+    idx: int, game_start: int = 0, game_end: int | None = None, game_stride: int = 1, game_offset: int = 0
+) -> bool:
+    """Is index idx of the dataset order inside this collect's slice [game_start, game_end),
+    and on its part of the stride (every game_stride-th game, starting game_offset in)?"""
+    if idx < game_start or (game_end is not None and idx >= game_end):
+        return False
+    return (idx - game_start) % game_stride == game_offset
 
 
-def slice_game_ids(inputs: list[dict], game_start: int = 0, game_end: int | None = None) -> list[str]:
-    """Game ids of the games this collect will play (dataset order, game_start up to game_end)."""
+def slice_game_ids(
+    inputs: list[dict], game_start: int = 0, game_end: int | None = None, game_stride: int = 1, game_offset: int = 0
+) -> list[str]:
+    """Game ids of the games this collect will play (dataset order, game_start up to
+    game_end, every game_stride-th one)."""
     return [
         game_id_from_file(str((ex.get("info") or {}).get("game_file", f"game{i}")))
         for i, ex in enumerate(inputs)
-        if in_slice(i, game_start, game_end)
+        if in_slice(i, game_start, game_end, game_stride, game_offset)
     ]
+
+
+def first_drop_turn(samples: list) -> int | None:
+    """The turn of a trunk's first context-window drop, None when it never drops.
+    interleave_rollout starts a new sample at every drop, so the turns before the
+    first one are the first sample's decision points; the first drop removes the
+    oldest message, which states the task."""
+    if len(samples) <= 1:
+        return None
+    return len(samples[0].decision_points or [])
 
 
 def _read_game_ids(path: Path) -> set[str]:
@@ -498,14 +521,19 @@ def check_not_packed(out_dir: Path) -> None:
 
 
 def check_allowed_games(
-    inputs: list[dict], game_start: int, allowed_ids_path: Path | None, game_end: int | None = None
+    inputs: list[dict],
+    game_start: int,
+    allowed_ids_path: Path | None,
+    game_end: int | None = None,
+    game_stride: int = 1,
+    game_offset: int = 0,
 ) -> None:
     """Abort before the first rollout when the collect's slice holds a game that is
     not in the allowed list (a JSON list, or {"game_ids": [...]} as holdout.json)."""
     if allowed_ids_path is None:
         return
     allowed = _read_game_ids(allowed_ids_path)
-    ids = slice_game_ids(inputs, game_start, game_end)
+    ids = slice_game_ids(inputs, game_start, game_end, game_stride, game_offset)
     outside = [g for g in ids if g not in allowed]
     if outside:
         raise ValueError(
@@ -515,14 +543,19 @@ def check_allowed_games(
 
 
 def check_denied_games(
-    inputs: list[dict], game_start: int, denied_ids_path: Path | None, game_end: int | None = None
+    inputs: list[dict],
+    game_start: int,
+    denied_ids_path: Path | None,
+    game_end: int | None = None,
+    game_stride: int = 1,
+    game_offset: int = 0,
 ) -> None:
     """Abort before the first rollout when the collect's slice holds a game of the
     denied list (the gold test set's games, for a collect of training data)."""
     if denied_ids_path is None:
         return
     denied = _read_game_ids(denied_ids_path)
-    ids = slice_game_ids(inputs, game_start, game_end)
+    ids = slice_game_ids(inputs, game_start, game_end, game_stride, game_offset)
     inside = [g for g in ids if g in denied]
     if inside:
         raise ValueError(
@@ -533,7 +566,7 @@ def check_denied_games(
 
 async def collect_game(ctx: _Ctx, idx: int, example: dict) -> None:
     cfg = ctx.config
-    if not in_slice(idx, cfg.game_start, cfg.game_end):
+    if not in_slice(idx, cfg.game_start, cfg.game_end, cfg.game_stride, cfg.game_offset):
         return  # outside this collect's slice of the dataset order
     game_file = str((example.get("info") or {}).get("game_file", f"game{idx}"))
     game_id = game_id_from_file(game_file)
@@ -558,6 +591,13 @@ async def collect_game(ctx: _Ctx, idx: int, example: dict) -> None:
     await ctx.write(trunk_record(samples, out, game_id=game_id, trunk_id=trunk_id, holdout=holdout))
     steps = out["trajectory"]
     T = len(steps)
+    # Roots only where the task statement is still in the context: the candidates
+    # end at the last turn before the first window drop (the root helpers leave
+    # out the last turn of the T they are given, hence the + 1).
+    drop_turn = first_drop_turn(samples)
+    T_roots = T
+    if cfg.roots_before_drop and drop_turn is not None:
+        T_roots = min(T, drop_turn + 1)
 
     def _upd_trunk(s: CollectStats) -> None:
         s.trunks += 1
@@ -576,13 +616,13 @@ async def collect_game(ctx: _Ctx, idx: int, example: dict) -> None:
     # 2./3. roots and branches
     if cfg.allocation in ("stratified", "even"):
         if cfg.allocation == "even":
-            root_turns = even_roots(T, cfg.roots_per_trunk)
+            root_turns = even_roots(T_roots, cfg.roots_per_trunk)
         else:
-            root_turns = stratified_roots(T, cfg.roots_per_trunk, cfg.early_tilt)
+            root_turns = stratified_roots(T_roots, cfg.roots_per_trunk, cfg.early_tilt)
         for t in root_turns:
             await _process_root(ctx, t=t, k_fan=cfg.branches_per_root, stage=None, exclude=set(), **common)
     else:
-        cands = stratified_roots(T, cfg.stage1_roots, cfg.early_tilt)
+        cands = stratified_roots(T_roots, cfg.stage1_roots, cfg.early_tilt)
         stage1: dict[int, float | None] = {}
         probe_action: dict[int, str] = {}
         for t in cands:
@@ -607,7 +647,10 @@ async def collect_game(ctx: _Ctx, idx: int, example: dict) -> None:
     # 4. done marker
     ctx.done_dir.mkdir(parents=True, exist_ok=True)
     marker.write_text(
-        json.dumps({"game_id": game_id, "trunk_id": trunk_id, "T": T, "G": G, "branches": budget[0], "holdout": holdout}),
+        json.dumps({
+            "game_id": game_id, "trunk_id": trunk_id, "T": T, "G": G, "branches": budget[0], "holdout": holdout,
+            "first_drop_turn": drop_turn,
+        }),
         encoding="utf-8",
     )
     await ctx.bump(lambda s: setattr(s, "games_done", s.games_done + 1))
@@ -662,7 +705,8 @@ async def branch_collect(config: BranchCollectConfig) -> None:
         f"B={config.roots_per_trunk} K={config.branches_per_root} n_unif={config.n_uniform} m={config.node_blocks} "
         f"tau={config.tau} theta={config.theta} n_elicit={config.n_elicit} "
         f"all_actions={config.all_actions} replays={config.replays}+{config.replays_extra} "
-        f"game_start={config.game_start} -> {out_dir}"
+        f"game_start={config.game_start} stride={config.game_stride}/{config.game_offset} "
+        f"roots_before_drop={config.roots_before_drop} -> {out_dir}"
     )
 
     env = vf.load_environment(config.env.id, **env_args)
@@ -684,9 +728,10 @@ async def branch_collect(config: BranchCollectConfig) -> None:
         dataset = env_group.get_dataset(seed=config.seed)
         n_games = config.games if config.games is not None else len(dataset)
         inputs = env._get_eval_inputs(n_games, 1)
-        check_allowed_games(inputs, config.game_start, config.allowed_ids_path, config.game_end)
-        check_denied_games(inputs, config.game_start, config.denied_ids_path, config.game_end)
-        n_play = len(slice_game_ids(inputs, config.game_start, config.game_end))
+        part = (config.game_end, config.game_stride, config.game_offset)
+        check_allowed_games(inputs, config.game_start, config.allowed_ids_path, *part)
+        check_denied_games(inputs, config.game_start, config.denied_ids_path, *part)
+        n_play = len(slice_game_ids(inputs, config.game_start, *part))
         upto = "" if config.game_end is None else f" up to {min(config.game_end, len(inputs)) - 1}"
         logger.info(
             f"{len(inputs)} games ({n_play} to play from index {config.game_start}{upto}) | "
