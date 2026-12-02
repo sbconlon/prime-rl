@@ -37,12 +37,20 @@ of gold set v1: the task line is gone from exactly the samples after the first).
 Pure functions first (records -> states -> truth -> score); the CLI loads the
 networks and writes gate/push.json. `truth_only` skips the networks and reports the
 kinds and the label noise, which is what the pilot needs.
+
+Two settings read the same states under another truth. `max_replays` keeps only
+the first replays of each action, which gives a gold set the label noise of a
+collect with fewer replays (a data round has one per action). `rows_from` takes
+the networks' numbers from earlier push JSONs and works out only the truth and
+the verdicts again, so no network is run. `game_stride` scores a spread sample
+of the games.
 """
 
 from __future__ import annotations
 
 import json
 import random
+import re
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -99,6 +107,30 @@ class PushEvalConfig(BaseConfig):
         bool,
         Field(description="Count the trunk's own outcome as one more replay of the played action."),
     ] = True
+    max_replays: Annotated[
+        int | None,
+        Field(
+            ge=1,
+            description=(
+                "Keep at most this many forced replays of each action, lowest replay index first "
+                "(None = all): the label noise of a collect with that many replays."
+            ),
+        ),
+    ] = None
+    game_stride: Annotated[
+        int, Field(ge=1, description="Score every game_stride-th game of each folder (games sorted by id).")
+    ] = 1
+    game_offset: Annotated[int, Field(ge=0, description="The first game taken with game_stride.")] = 0
+    rows_from: Annotated[
+        list[Path],
+        Field(
+            description=(
+                "Earlier push JSONs of the same states. The networks' numbers are taken from them and "
+                "only the truth and the verdicts are worked out again; no network is run. One output "
+                "per file, next to `out`: <out stem>__<file stem>.json."
+            )
+        ),
+    ] = []
     # --- the advantage rule, as the run sets it ---
     margin: Annotated[float, Field(ge=0.0, description="delta: regret at or below it counts as zero.")] = 0.10
     anchor: Annotated[float, Field(gt=0.0, description="kappa: votes held by the current policy.")] = 0.3
@@ -132,6 +164,10 @@ class PushEvalConfig(BaseConfig):
             raise ValueError("set exactly one of dataset and gold_dirs")
         if self.gold_dirs and self.nodes_dir is not None:
             raise ValueError("nodes_dir goes with dataset; each of gold_dirs has its own nodes/")
+        if self.game_offset >= self.game_stride:
+            raise ValueError("game_offset must be below game_stride")
+        if self.rows_from and self.truth_only:
+            raise ValueError("rows_from and truth_only do not go together")
         return self
 
 
@@ -166,15 +202,32 @@ class Truth:
 # ---------------------------------------------------------------------------
 
 
+_REPLAY = re.compile(r"-r(\d+)$")
+
+
+def replay_index(branch_id: str | None) -> int:
+    """The replay number in a branch id ("...-b3-r2" -> 2). A collect with one
+    replay per action writes no "-r" part: that is replay 0."""
+    m = _REPLAY.search(branch_id or "")
+    return int(m.group(1)) if m else 0
+
+
 def gold_states(
     records: Iterable[BranchRecord],
     *,
     holdout_only: bool = False,
     include_trunk: bool = True,
+    max_replays: int | None = None,
 ) -> list[GoldState]:
     """Group forced branches by root (trunk_id, root_turn). The context, the
     admissible set and the played action come from the trunk's own decision point
-    at that turn. Deterministic order: by (game_id, trunk_id, turn)."""
+    at that turn. Deterministic order: by (game_id, trunk_id, turn).
+
+    `max_replays` keeps at most that many forced replays of each action, lowest
+    replay index first (ties by branch id). The first replays of a gold set were
+    all launched alike, while its second pass was chosen by outcome, so cutting by
+    index gives the returns a collect with fewer replays would have seen. The
+    trunk's own outcome, when counted, comes on top."""
     trunks: dict[str, BranchRecord] = {}
     by_root: dict[tuple[str, int], list[BranchRecord]] = defaultdict(list)
     for r in records:
@@ -202,18 +255,33 @@ def gold_states(
             a_taken=admissible[dp.executed_action_idx],
             window_drops=next(i for i, x in enumerate(trunk.samples) if x is s),
         )
+        forced: dict[str, list[tuple[int, str, float]]] = {}
         for b in branches:
             fb = _joint_dp(b, b.root_dp)
             if fb is None:
                 continue
             _, bdp = fb
             action = str(bdp.admissible_actions[bdp.executed_action_idx])
-            state.returns.setdefault(action, []).append(_episode_return(b))
+            forced.setdefault(action, []).append(
+                (replay_index(b.branch_id), str(b.branch_id or ""), _episode_return(b))
+            )
+        for action, got in forced.items():
+            if max_replays is not None:
+                got = sorted(got)[:max_replays]
+            state.returns[action] = [g for _, _, g in got]
         if include_trunk:
             state.returns.setdefault(state.a_taken, []).append(_episode_return(trunk))
         states.append(state)
     states.sort(key=lambda st: (st.game_id, st.trunk_id, st.turn))
     return states
+
+
+def sample_games(states: list[GoldState], stride: int = 1, offset: int = 0) -> list[GoldState]:
+    """Every `stride`-th game, starting at `offset`, of the games sorted by id."""
+    if stride <= 1:
+        return states
+    keep = set(sorted({st.game_id for st in states})[offset::stride])
+    return [st for st in states if st.game_id in keep]
 
 
 # ---------------------------------------------------------------------------
@@ -323,6 +391,44 @@ def pi_hat_from_node(node: dict, admissible: list[str]) -> list[float] | None:
 # ---------------------------------------------------------------------------
 
 
+def _truth_row(st: GoldState, truth: Truth) -> dict:
+    """The half of a row that the truth decides."""
+    return {
+        "game_id": st.game_id,
+        "trunk_id": st.trunk_id,
+        "turn": st.turn,
+        "a_taken": st.a_taken,
+        "n_admissible": len(st.admissible),
+        "kind": truth.kind,
+        "fine_kind": fine_kind(truth),
+        "source": st.source,
+        "window_drops": st.window_drops,
+        "task_in_context": st.window_drops == 0,
+        "rate_taken": truth.rate_taken,
+        "rates": truth.rates,
+        "better": truth.better,
+        "coverage": truth.coverage,
+        "replays": {a: len(g) for a, g in st.returns.items()},
+    }
+
+
+def _verdicts(truth: Truth, pushed_down: bool, lifted: str | None) -> dict:
+    """The three verdicts of one state (None where a verdict does not apply)."""
+    beaten = truth.kind == "beaten"
+    return {
+        "harm": pushed_down if truth.kind == "fine" else None,
+        "catch": pushed_down if beaten else None,
+        "lift": (lifted in truth.better) if beaten else None,
+        "lift_weak": (lifted is not None and truth.rates.get(lifted, -1.0) > (truth.rate_taken or 0.0))
+        if beaten
+        else None,
+    }
+
+
+# What the networks and the rule say about a state; the truth does not enter.
+NETWORK_KEYS = ("v", "q_plus", "pi_hat", "adv", "adv_taken", "pushed_down", "lifted")
+
+
 def score_states(
     states: list[GoldState],
     value_fn: Callable[[list[int], list[str]], tuple[float, list[float]]],
@@ -341,23 +447,7 @@ def score_states(
     rows: list[dict] = []
     for st in states:
         truth = truth_of(st, min_replays=min_replays, clear_gap=clear_gap, fine_gap=fine_gap, min_coverage=min_coverage)
-        row: dict = {
-            "game_id": st.game_id,
-            "trunk_id": st.trunk_id,
-            "turn": st.turn,
-            "a_taken": st.a_taken,
-            "n_admissible": len(st.admissible),
-            "kind": truth.kind,
-            "fine_kind": fine_kind(truth),
-            "source": st.source,
-            "window_drops": st.window_drops,
-            "task_in_context": st.window_drops == 0,
-            "rate_taken": truth.rate_taken,
-            "rates": truth.rates,
-            "better": truth.better,
-            "coverage": truth.coverage,
-            "replays": {a: len(g) for a, g in st.returns.items()},
-        }
+        row = _truth_row(st, truth)
         pi_hat = pi_hat_fn(st)
         if pi_hat is None:
             row.update(scored=False, reason="no policy probabilities for this state")
@@ -378,13 +468,43 @@ def score_states(
             adv_taken=adv[i_taken],
             pushed_down=pushed_down,
             lifted=lifted,
-            harm=pushed_down if truth.kind == "fine" else None,
-            catch=pushed_down if truth.kind == "beaten" else None,
-            lift=(lifted in truth.better) if truth.kind == "beaten" else None,
-            lift_weak=(lifted is not None and truth.rates.get(lifted, -1.0) > (truth.rate_taken or 0.0))
-            if truth.kind == "beaten"
-            else None,
+            **_verdicts(truth, pushed_down, lifted),
         )
+        rows.append(row)
+    return rows
+
+
+def rescore_states(
+    states: list[GoldState],
+    earlier_rows: list[dict],
+    *,
+    min_replays: int = 2,
+    clear_gap: float = 0.5,
+    fine_gap: float = 0.0,
+    min_coverage: float = 0.8,
+) -> list[dict]:
+    """The rows of an earlier scoring under another truth. What the networks and
+    the rule said (values, advantages, which action is pushed down or lifted) is
+    taken as it is; the kind of each state and the three verdicts are worked out
+    again from `states`. A state the earlier scoring does not hold is left unscored."""
+    earlier = {(r["game_id"], r["trunk_id"], int(r["turn"])): r for r in earlier_rows}
+    rows: list[dict] = []
+    for st in states:
+        truth = truth_of(st, min_replays=min_replays, clear_gap=clear_gap, fine_gap=fine_gap, min_coverage=min_coverage)
+        row = _truth_row(st, truth)
+        old = earlier.get((st.game_id, st.trunk_id, st.turn))
+        if old is None:
+            row.update(scored=False, reason="not in the earlier scoring")
+        elif not old.get("scored"):
+            row.update(scored=False, reason=old.get("reason", "not scored earlier"))
+        elif old.get("a_taken") != st.a_taken or old.get("n_admissible") != len(st.admissible):
+            row.update(scored=False, reason="the earlier scoring saw another state here")
+        else:
+            row.update(
+                scored=True,
+                **{k: old[k] for k in NETWORK_KEYS},
+                **_verdicts(truth, bool(old["pushed_down"]), old["lifted"]),
+            )
         rows.append(row)
     return rows
 
@@ -573,9 +693,10 @@ def node_pi_hat_fn(nodes_dir: Path | dict[str, Path]) -> Callable[[GoldState], l
 def load_gold(config: PushEvalConfig) -> tuple[list[GoldState], Path | dict[str, Path]]:
     """The gold states and where their node files are. With gold_dirs every state
     carries its folder's name as source; a game found in two folders is an error."""
+    kw = dict(holdout_only=config.holdout_only, include_trunk=config.include_trunk, max_replays=config.max_replays)
     if not config.gold_dirs:
-        states = gold_states(
-            read_branch_records(config.dataset), holdout_only=config.holdout_only, include_trunk=config.include_trunk
+        states = sample_games(
+            gold_states(read_branch_records(config.dataset), **kw), config.game_stride, config.game_offset
         )
         nodes = config.nodes_dir if config.nodes_dir is not None else Path(config.dataset).parent / "nodes"
         return states, nodes
@@ -586,10 +707,10 @@ def load_gold(config: PushEvalConfig) -> tuple[list[GoldState], Path | dict[str,
     nodes_by_source: dict[str, Path] = {}
     owner: dict[str, str] = {}
     for d, name in zip(config.gold_dirs, names):
-        part = gold_states(
-            read_branch_records(Path(d) / "records.msgpack"),
-            holdout_only=config.holdout_only,
-            include_trunk=config.include_trunk,
+        part = sample_games(
+            gold_states(read_branch_records(Path(d) / "records.msgpack"), **kw),
+            config.game_stride,
+            config.game_offset,
         )
         for st in part:
             if owner.setdefault(st.game_id, name) != name:
@@ -598,6 +719,56 @@ def load_gold(config: PushEvalConfig) -> tuple[list[GoldState], Path | dict[str,
         states += part
         nodes_by_source[name] = Path(d) / "nodes"
     return states, nodes_by_source
+
+
+def scored_parts(rows: list[dict], config: PushEvalConfig) -> dict:
+    """Everything the payload says about scored rows: the summaries, the split by
+    task statement with the verdict, the breakdowns and the split by folder."""
+    line_kw = dict(
+        harm_max=config.harm_max,
+        catch_min=config.catch_min,
+        lift_min=config.lift_min,
+        bootstrap=config.bootstrap,
+        seed=config.seed,
+    )
+    out: dict = {"summary": summarize(rows, **line_kw), "states": rows, "breakdowns": breakdowns(rows)}
+    split = rows_by_task(rows)
+    out["by_task"] = {name: summarize(part, **line_kw) for name, part in split.items()}
+    out["breakdowns_in_context"] = breakdowns(split["in_context"])
+    out["verdict"] = line_verdict(out["by_task"]["in_context"], out["by_task"]["gone"])
+    merged_sources = {} if config.gold_dirs else read_sources(Path(config.dataset).parent)
+    by_source = rows_by_source(rows, merged_sources)
+    if by_source:
+        out["by_source"] = {name: summarize(part, **line_kw) for name, part in by_source.items()}
+        out["by_source_in_context"] = {
+            name: summarize([r for r in part if r.get("task_in_context", True)], **line_kw)
+            for name, part in by_source.items()
+        }
+    return out
+
+
+def _score_line(payload: dict, dest: Path) -> str:
+    s = payload["by_task"]["in_context"]
+    quiet = payload["verdict"]["quiet"]
+
+    def show(key: str) -> str:
+        d = s[key]
+        if d["rate"] is None:
+            return f"{key} n/a"
+        ci = d["interval95"]
+        band = f" [{ci[0]:.3f}, {ci[1]:.3f}]" if ci else ""
+        return f"{key} {d['rate']:.3f}{band} (n={d['n']}, {d['verdict']})"
+
+    quiet_txt = "n/a" if quiet["rate"] is None else f"{quiet['rate']:.3f} (n={quiet['n']}, {quiet['verdict']})"
+    return (
+        f"push score, task in context: {show('harm')} | {show('catch')} | {show('lift')} | kinds {s['kinds']} | "
+        f"passed={s['passed']} | task gone, harm {quiet_txt} | all states: "
+        + ", ".join(
+            f"{k} n/a" if payload["summary"][k]["rate"] is None else f"{k} {payload['summary'][k]['rate']:.3f}"
+            for k in ("harm", "catch", "lift")
+        )
+        + f" -> {dest}"
+    )
 
 
 def push_eval(config: PushEvalConfig) -> dict:
@@ -620,6 +791,9 @@ def push_eval(config: PushEvalConfig) -> dict:
             "anchor": config.anchor,
             "eps": config.eps,
             "include_trunk": config.include_trunk,
+            "max_replays": config.max_replays,
+            "game_stride": config.game_stride,
+            "game_offset": config.game_offset,
             **truth_kw,
         },
         "label_noise": label_noise(states, min_replays=config.min_replays),
@@ -654,6 +828,25 @@ def push_eval(config: PushEvalConfig) -> dict:
             },
         }
         logger.success(f"truth only: {payload['truth']} | label noise: {payload['label_noise']}")
+    elif config.rows_from:
+        # The same scoring under another truth: no network is run.
+        written: list[str] = []
+        for src in config.rows_from:
+            earlier = json.loads(Path(src).read_text(encoding="utf-8"))
+            rows = rescore_states(states, earlier.get("states") or [], **truth_kw)
+            part = {
+                **payload,
+                "rows_from": str(src),
+                "value_state": earlier.get("value_state"),
+                **scored_parts(rows, config),
+            }
+            dest = Path(config.out).parent / f"{Path(config.out).stem}__{Path(src).stem}.json"
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with open(dest, "w") as f:
+                json.dump(part, f, indent=2)
+            logger.success(_score_line(part, dest))
+            written.append(str(dest))
+        payload["rescored"] = written
     else:
         if config.value_state is None or config.model is None:
             raise ValueError("value_state and [model] are required unless truth_only = true")
@@ -681,65 +874,8 @@ def push_eval(config: PushEvalConfig) -> dict:
             **truth_kw,
         )
         payload["value_state"] = str(config.value_state)
-        payload["summary"] = summarize(
-            rows,
-            harm_max=config.harm_max,
-            catch_min=config.catch_min,
-            lift_min=config.lift_min,
-            bootstrap=config.bootstrap,
-            seed=config.seed,
-        )
-        payload["states"] = rows
-        payload["breakdowns"] = breakdowns(rows)
-        line_kw = dict(
-            harm_max=config.harm_max,
-            catch_min=config.catch_min,
-            lift_min=config.lift_min,
-            bootstrap=config.bootstrap,
-            seed=config.seed,
-        )
-        split = rows_by_task(rows)
-        payload["by_task"] = {name: summarize(part, **line_kw) for name, part in split.items()}
-        payload["verdict"] = line_verdict(payload["by_task"]["in_context"], payload["by_task"]["gone"])
-        merged_sources = {} if config.gold_dirs else read_sources(Path(config.dataset).parent)
-        by_source = rows_by_source(rows, merged_sources)
-        if by_source:
-            payload["by_source"] = {
-                name: summarize(
-                    part,
-                    harm_max=config.harm_max,
-                    catch_min=config.catch_min,
-                    lift_min=config.lift_min,
-                    bootstrap=config.bootstrap,
-                    seed=config.seed,
-                )
-                for name, part in by_source.items()
-            }
-            payload["by_source_in_context"] = {
-                name: summarize([r for r in part if r.get("task_in_context", True)], **line_kw)
-                for name, part in by_source.items()
-            }
-        s = payload["by_task"]["in_context"]
-        quiet = payload["verdict"]["quiet"]
-
-        def show(key: str) -> str:
-            d = s[key]
-            if d["rate"] is None:
-                return f"{key} n/a"
-            ci = d["interval95"]
-            band = f" [{ci[0]:.3f}, {ci[1]:.3f}]" if ci else ""
-            return f"{key} {d['rate']:.3f}{band} (n={d['n']}, {d['verdict']})"
-
-        quiet_txt = "n/a" if quiet["rate"] is None else f"{quiet['rate']:.3f} (n={quiet['n']}, {quiet['verdict']})"
-        logger.success(
-            f"push score, task in context: {show('harm')} | {show('catch')} | {show('lift')} | kinds {s['kinds']} | "
-            f"passed={s['passed']} | task gone, harm {quiet_txt} | all states: "
-            + ", ".join(
-                f"{k} n/a" if payload["summary"][k]["rate"] is None else f"{k} {payload['summary'][k]['rate']:.3f}"
-                for k in ("harm", "catch", "lift")
-            )
-            + f" -> {config.out}"
-        )
+        payload.update(scored_parts(rows, config))
+        logger.success(_score_line(payload, Path(config.out)))
     Path(config.out).parent.mkdir(parents=True, exist_ok=True)
     with open(config.out, "w") as f:
         json.dump(payload, f, indent=2)
