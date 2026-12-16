@@ -576,6 +576,12 @@ def _rate(rows: list[dict], key: str) -> tuple[float | None, int]:
     return ((sum(1 for x in vals if x) / len(vals)) if vals else None), len(vals)
 
 
+def mean_gain(rows: list[dict]) -> float | None:
+    """Gain per state over the scored rows of every kind (fine, beaten, unclear)."""
+    gains = [r["gain"] for r in rows if r.get("scored") and r.get("gain") is not None]
+    return (sum(gains) / len(gains)) if gains else None
+
+
 def summarize(
     rows: list[dict],
     *,
@@ -599,13 +605,16 @@ def summarize(
         by_game[r["game_id"]].append(r)
     games = sorted(by_game)
     rng = random.Random(seed)
-    draws: dict[str, list[float]] = {"harm": [], "catch": [], "lift": []}
+    draws: dict[str, list[float]] = {"harm": [], "catch": [], "lift": [], "gain": []}
     for _ in range(bootstrap if len(games) > 1 else 0):
         sample = [r for g in (rng.choice(games) for _ in games) for r in by_game[g]]
-        for key in draws:
+        for key in ("harm", "catch", "lift"):
             rate, _ = _rate(sample, key)
             if rate is not None:
                 draws[key].append(rate)
+        mean = mean_gain(sample)
+        if mean is not None:
+            draws["gain"].append(mean)
 
     def interval(key: str) -> list[float] | None:
         xs = sorted(draws[key])
@@ -631,8 +640,9 @@ def summarize(
     lift_weak, _ = _rate(scored, "lift_weak")
     out["lift_weak"] = lift_weak
     out["harm_pushed_down"], _ = _rate(scored, "harm_pushed_down")
-    gains = [r["gain"] for r in scored if r.get("gain") is not None]
-    out["gain_per_state"] = (sum(gains) / len(gains)) if gains else None
+    # the number designs are ranked by; harm, catch and lift stay the pass line
+    out["gain_per_state"] = mean_gain(scored)
+    out["gain_interval95"] = interval("gain")
     helpful = sum(1 for r in scored if r.get("catch"))
     harmful = sum(1 for r in scored if r.get("harm"))
     out["helpful_pushes"] = helpful
