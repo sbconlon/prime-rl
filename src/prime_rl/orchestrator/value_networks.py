@@ -67,6 +67,11 @@ class ValueNetworkConfig:
     base_model_name: str
     lora: LoRAConfig
     polyak_tau: float = 0.005
+    # Adapters split by position (testbed architecture 3): the context always goes through
+    # V's adapter (slot 0), and Q+'s adapter (slot 1) acts on the action's tokens alone.
+    # The action still attends to the whole context. V and Q+ read the same encoding of
+    # it, and both losses train that encoding. Warm start and push_eval only.
+    split_adapters: bool = False
 
 
 class ValueHead(nn.Module):
@@ -133,6 +138,18 @@ def _adapter_routing(slot: int, n_tokens: int) -> Iterator[None]:
     yield
 
 
+@contextmanager
+def _split_routing(n_context: int, n_action: int) -> Iterator[None]:
+    """Route the first n_context tokens to V's slot and the n_action after them to Q+'s.
+    The layer hands out tokens in slot order, so the context must come first and the
+    batch must be one row."""
+    routing = torch.zeros(N_ADAPTERS, dtype=torch.long)
+    routing[V_SLOT] = n_context
+    routing[Q_PLUS_SLOT] = n_action
+    set_lora_num_tokens(routing)
+    yield
+
+
 class ValueNetworkBackbone(nn.Module):
     """SFT'd base + 3-slot MultiLoRALinear (V/Q+/V_target) + 3 value heads.
 
@@ -147,8 +164,10 @@ class ValueNetworkBackbone(nn.Module):
         base_model: nn.Module,
         lora_config: LoRAConfig,
         polyak_tau: float = 0.005,
+        split_adapters: bool = False,
     ):
         super().__init__()
+        self.split_adapters = split_adapters
 
         # MultiLoRALinear's __init__ reads from the global LoRA state, so it
         # must be initialized with the right shape (N_ADAPTERS=3) before we
@@ -220,6 +239,7 @@ class ValueNetworkBackbone(nn.Module):
             base_model=base_model,
             lora_config=config.lora,
             polyak_tau=config.polyak_tau,
+            split_adapters=config.split_adapters,
         )
 
     # -------------------------------------------------------------------
@@ -284,6 +304,12 @@ class ValueNetworkBackbone(nn.Module):
         hidden = self._forward_base(input_ids, V_TARGET_SLOT)
         return self.v_target_head(hidden[:, -1, :])
 
+    def _route_pair(self, n_context: int, n_action: int):
+        """Adapters for one row of n_context context tokens followed by n_action action tokens."""
+        if self.split_adapters:
+            return _split_routing(n_context, n_action)
+        return _adapter_routing(Q_PLUS_SLOT, n_context + n_action)
+
     def forward_q_plus_action(
         self,
         observation_ids: Tensor,
@@ -318,10 +344,13 @@ class ValueNetworkBackbone(nn.Module):
         """
         full_ids = torch.cat([observation_ids, action_ids], dim=-1)
         batch, seq = full_ids.shape
+        if self.split_adapters and batch > 1:
+            raise NotImplementedError("split adapters take one row at a time")
         # Standard causal: route the Q+ adapter but pass NO attention_mask, so the
         # base model applies its default self-inclusive causal mask. (Do not route
         # through _forward_base, which injects the strict-causal mask for Q_PLUS_SLOT.)
-        with _adapter_routing(Q_PLUS_SLOT, batch * seq):
+        o_tokens = batch * observation_ids.shape[-1]
+        with self._route_pair(o_tokens, batch * seq - o_tokens):
             output = self.base_model(full_ids)
         hidden = output.last_hidden_state  # [batch, seq, hidden]
         if action_lengths is None:
@@ -356,11 +385,29 @@ class ValueNetworkBackbone(nn.Module):
         Returns:
             [len(action_ids_list)]
         """
+        if not action_ids_list:
+            return torch.empty(0, device=context_ids.device)
+        hidden, ends = self._read_context_and_actions(context_ids, action_ids_list, context_lengths)
+        return self.q_plus_head(hidden[ends])
+
+    def forward_v_and_actions(
+        self, context_ids: Tensor, action_ids_list: list[Tensor], context_lengths: list[int] | None = None
+    ) -> tuple[Tensor, Tensor]:
+        """V after every context token [c_len] and Q+ of every action, from one pass. Only
+        with split adapters: there the context is read the same way for both."""
+        if not self.split_adapters:
+            raise ValueError("forward_v_and_actions needs a backbone with split_adapters = True")
+        hidden, ends = self._read_context_and_actions(context_ids, action_ids_list, context_lengths)
+        return self.v_head(hidden[: context_ids.reshape(-1).shape[0]]), self.q_plus_head(hidden[ends])
+
+    def _read_context_and_actions(
+        self, context_ids: Tensor, action_ids_list: list[Tensor], context_lengths: list[int] | None = None
+    ) -> tuple[Tensor, Tensor]:
+        """The block-masked pass behind forward_q_plus_action_set. Returns the hidden
+        states [c_len + all action tokens, hidden] and the index of each action's end."""
         ctx = context_ids.reshape(-1)
         device = ctx.device
         c_len = int(ctx.shape[0])
-        if not action_ids_list:
-            return torch.empty(0, device=device)
         lengths = [c_len] * len(action_ids_list) if context_lengths is None else list(context_lengths)
         if len(lengths) != len(action_ids_list):
             raise ValueError("one context length per action")
@@ -386,15 +433,14 @@ class ValueNetworkBackbone(nn.Module):
         attn_dtype = next(self.base_model.parameters()).dtype
         mask = torch.zeros(total, total, dtype=attn_dtype, device=device)
         mask.masked_fill_(~keep, torch.finfo(attn_dtype).min)
-        with _adapter_routing(Q_PLUS_SLOT, total):
+        with self._route_pair(c_len, total - c_len):
             output = self.base_model(
                 torch.cat([ctx, *acts]).unsqueeze(0),
                 attention_mask=mask[None, None],
                 position_ids=position_ids.unsqueeze(0),
                 use_cache=False,
             )
-        hidden = output.last_hidden_state[0, torch.tensor(terminals, device=device), :]
-        return self.q_plus_head(hidden)
+        return output.last_hidden_state[0], torch.tensor(terminals, device=device)
 
     def forward_q_plus_action_shared_o(
         self,
@@ -435,7 +481,7 @@ class ValueNetworkBackbone(nn.Module):
 
         # Prefill o once under the Q+ adapter, capturing the standard-causal KV cache.
         o_cache = DynamicCache()
-        with _adapter_routing(Q_PLUS_SLOT, o_len):
+        with self._route_pair(o_len, 0):
             self.base_model(observation_ids, past_key_values=o_cache, use_cache=True)
         # Snapshot the per-layer o keys/values (shared, read-only across actions:
         # DynamicCache.update concatenates into fresh tensors, never mutating these).
@@ -451,7 +497,7 @@ class ValueNetworkBackbone(nn.Module):
             for i, (k, v) in enumerate(o_layers):
                 cache.update(k, v, i)
             pos = torch.arange(o_len, o_len + a_len, device=device).unsqueeze(0)
-            with _adapter_routing(Q_PLUS_SLOT, a_len):
+            with self._route_pair(0, a_len):
                 out = self.base_model(
                     a_ids_t,
                     past_key_values=cache,
@@ -492,6 +538,8 @@ class ValueNetworkBackbone(nn.Module):
             forward_q_plus_action_batched_kernel,
         )
 
+        if self.split_adapters:
+            raise NotImplementedError("the batched kernel reads the context through the Q+ adapter")
         if observation_ids.dim() == 1:
             observation_ids = observation_ids.unsqueeze(0)
         device = observation_ids.device

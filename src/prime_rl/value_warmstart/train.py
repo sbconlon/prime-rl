@@ -179,6 +179,8 @@ def train(
     (tests: the tiny CPU backbone); otherwise they are built from config.model.
     Returns the final summary dict (also written to output_dir/summary.json)."""
     logger = setup_logger(config.log.level)
+    if config.model.split_adapters and not config.data.read_once:
+        raise ValueError("model.split_adapters needs data.read_once")
 
     if torch.cuda.is_available():
         device = torch.device("cuda")
@@ -196,10 +198,15 @@ def train(
         )
         base = AutoModel.from_pretrained(config.model.base_model_name, dtype=dtype)
         backbone = ValueNetworkBackbone(
-            base, lora_config=config.model.lora, polyak_tau=config.model.polyak_tau
+            base,
+            lora_config=config.model.lora,
+            polyak_tau=config.model.polyak_tau,
+            split_adapters=config.model.split_adapters,
         ).to(device=device, dtype=dtype)
     else:
         device = next(backbone.parameters()).device
+    if backbone.split_adapters != config.model.split_adapters:
+        raise ValueError("the injected backbone and the config disagree about model.split_adapters")
     if tokenizer is None:
         tokenizer = AutoTokenizer.from_pretrained(config.model.base_model_name)
     # float32 master weights + float32 AdamW state: with bfloat16 parameters the
