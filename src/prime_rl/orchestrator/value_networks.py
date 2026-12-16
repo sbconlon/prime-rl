@@ -332,6 +332,70 @@ class ValueNetworkBackbone(nn.Module):
             terminal = hidden[torch.arange(batch, device=hidden.device), term_idx, :]
         return self.q_plus_head(terminal)
 
+    def forward_q_plus_action_set(
+        self,
+        context_ids: Tensor,
+        action_ids_list: list[Tensor],
+        context_lengths: list[int] | None = None,
+    ) -> Tensor:
+        """Q+ of many actions from ONE forward, with gradients (the training path).
+
+        The context is read once and every action is appended behind it. A block
+        mask lets action i see the first context_lengths[i] context tokens and
+        itself, nothing of the other actions, and its positions continue from
+        its own context length. Each value therefore equals the naive
+        forward_q_plus_action(context[:n_i], action_i), the parity oracle.
+
+        All actions of one state share the full context (context_lengths None).
+        The turns of one trajectory pass the trajectory once and one length per turn.
+
+        Args:
+            context_ids: [1, c_len] or [c_len].
+            action_ids_list: list of [a_len] action token tensors, terminator included.
+            context_lengths: per action, how many context tokens it continues from.
+        Returns:
+            [len(action_ids_list)]
+        """
+        ctx = context_ids.reshape(-1)
+        device = ctx.device
+        c_len = int(ctx.shape[0])
+        if not action_ids_list:
+            return torch.empty(0, device=device)
+        lengths = [c_len] * len(action_ids_list) if context_lengths is None else list(context_lengths)
+        if len(lengths) != len(action_ids_list):
+            raise ValueError("one context length per action")
+        if min(lengths) < 1 or max(lengths) > c_len:
+            raise ValueError(f"context lengths must lie in 1..{c_len}")
+        acts = [a.reshape(-1).to(device=device, dtype=torch.long) for a in action_ids_list]
+        if any(a.numel() == 0 for a in acts):
+            raise ValueError("empty action")
+        total = c_len + sum(int(a.numel()) for a in acts)
+        keep = torch.zeros(total, total, dtype=torch.bool, device=device)
+        keep[:c_len, :c_len] = torch.ones(c_len, c_len, dtype=torch.bool, device=device).tril()
+        position_ids = torch.empty(total, dtype=torch.long, device=device)
+        position_ids[:c_len] = torch.arange(c_len, device=device)
+        terminals = []
+        start = c_len
+        for a, n in zip(acts, lengths):
+            end = start + int(a.numel())
+            keep[start:end, :n] = True
+            keep[start:end, start:end] = torch.ones(end - start, end - start, dtype=torch.bool, device=device).tril()
+            position_ids[start:end] = torch.arange(n, n + end - start, device=device)
+            terminals.append(end - 1)
+            start = end
+        attn_dtype = next(self.base_model.parameters()).dtype
+        mask = torch.zeros(total, total, dtype=attn_dtype, device=device)
+        mask.masked_fill_(~keep, torch.finfo(attn_dtype).min)
+        with _adapter_routing(Q_PLUS_SLOT, total):
+            output = self.base_model(
+                torch.cat([ctx, *acts]).unsqueeze(0),
+                attention_mask=mask[None, None],
+                position_ids=position_ids.unsqueeze(0),
+                use_cache=False,
+            )
+        hidden = output.last_hidden_state[0, torch.tensor(terminals, device=device), :]
+        return self.q_plus_head(hidden)
+
     def forward_q_plus_action_shared_o(
         self,
         observation_ids: Tensor,
