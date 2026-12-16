@@ -45,6 +45,7 @@ from prime_rl.configs.trainer import CheckpointConfig
 from prime_rl.advantage_trainer.shared import (
     setup_value_optimizer,
     value_regression_backward,
+    value_regression_backward_read_once,
 )
 from prime_rl.configs.value_warmstart import WarmStartTrainConfig
 from prime_rl.orchestrator.value_networks import ValueNetworkBackbone
@@ -56,7 +57,7 @@ from prime_rl.value_warmstart.contrast_eval import (
     holdout_records,
     score_pairs,
 )
-from prime_rl.value_warmstart.data import BranchedDataset, WarmStartDataset
+from prime_rl.value_warmstart.data import BranchedDataset, ReadOnceDataset, WarmStartDataset
 
 PROVENANCES = ("trunk", "branch")
 
@@ -66,6 +67,22 @@ def _shuffled_batches(n: int, batch_size: int, seed: int) -> Iterator[list[int]]
     generator = torch.Generator().manual_seed(seed)
     perm = torch.randperm(n, generator=generator).tolist()
     for start in range(0, n, batch_size):
+        yield perm[start : start + batch_size]
+
+
+def _even_batches(strata: list[int], batch_size: int, seed: int) -> Iterator[list[int]]:
+    """Like _shuffled_batches, but every stratum is spread evenly over the epoch, so
+    each batch holds close to the same mix. With few, heavy readings (one state with
+    all its actions) a plain shuffle gives some batches three and others none."""
+    generator = torch.Generator().manual_seed(seed)
+    keyed: list[tuple[float, int]] = []
+    for s in sorted(set(strata)):
+        members = [i for i, x in enumerate(strata) if x == s]
+        order = torch.randperm(len(members), generator=generator).tolist()
+        offset = float(torch.rand(1, generator=generator))
+        keyed += [((rank + offset) / len(members), members[j]) for rank, j in enumerate(order)]
+    perm = [i for _, i in sorted(keyed)]
+    for start in range(0, len(perm), batch_size):
         yield perm[start : start + batch_size]
 
 
@@ -83,6 +100,7 @@ def _load_dataset(config: WarmStartTrainConfig):
     """The dataset for config.data.kind, plus its per-sample provenance list and
     the held-out game ids (empty for the single-action kind)."""
     if config.data.kind == "branched":
+        only = None if config.data.games_path is None else _load_holdout_ids(config.data.games_path)
         ds = BranchedDataset(
             config.data.path,
             holdout_ids=_load_holdout_ids(config.data.holdout_ids_path),
@@ -90,7 +108,10 @@ def _load_dataset(config: WarmStartTrainConfig):
             min_p_accept=config.data.min_p_accept,
             forced_step_only=config.data.forced_step_only,
             extra=[(e.path, e.forced_step_only) for e in config.data.extra],
+            only_games=only,
         )
+        if only is not None and ds.game_ids != only:
+            raise ValueError(f"{len(only - ds.game_ids)} of the {len(only)} games in games_path are not in the data")
         return ds, list(ds.provenance), sorted(ds.holdout_game_ids)
     ds = WarmStartDataset(config.data.path)
     return ds, ["trunk"] * len(ds), []
@@ -166,6 +187,8 @@ def train(
         device = torch.device("cpu")
         dtype = torch.float32
 
+    # The adapters start from random numbers: without this, two runs with one seed differ.
+    torch.manual_seed(config.seed)
     if backbone is None:
         logger.info(
             f"Loading value backbone from {config.model.base_model_name} "
@@ -204,6 +227,22 @@ def train(
         "Free baseline (best constant prediction = a network that has learned nothing): "
         f"l_v={baselines['l_v']['loss']:.4f} l_q={baselines['l_q']['loss']:.4f}"
     )
+    # Read each context once: the loop below then walks over readings. `rows` stays
+    # the sample-level dataset, which the summary describes.
+    rows = dataset
+    read_once = config.data.read_once
+    if read_once:
+        dataset = ReadOnceDataset(rows)
+        many = dataset.strata.count(0)
+        logger.info(
+            f"Read once: {len(rows)} samples -> {len(dataset)} readings ({many} states with all their forced "
+            f"actions, {len(dataset) - many} trajectories)"
+        )
+
+    def _batches(epoch_seed: int) -> Iterator[list[int]]:
+        if read_once:
+            return _even_batches(dataset.strata, config.data.batch_size, epoch_seed)
+        return _shuffled_batches(len(dataset), config.data.batch_size, epoch_seed)
 
     # Checkpointing. Two artifacts, both written at every checkpoint (every
     # config.ckpt_every_steps optimizer steps and at each epoch end):
@@ -222,6 +261,8 @@ def train(
     progress_path = resume_dir / "progress.json"
     n_batches_per_epoch = -(-len(dataset) // config.data.batch_size)
     total_steps = config.max_epochs * n_batches_per_epoch
+    # Read once: every sample counts the same over the epoch, whatever batch it is in.
+    samples_per_batch = len(rows) / n_batches_per_epoch
     shape = {"n_samples": len(dataset), "batch_size": config.data.batch_size, "seed": config.seed}
 
     global_step = 0
@@ -251,17 +292,20 @@ def train(
     summary: dict = {
         "dataset_kind": config.data.kind,
         "dataset_path": str(config.data.path),
-        "n_samples": len(dataset),
+        "n_samples": len(rows),
+        "read_once": read_once,
+        "n_readings": len(dataset) if read_once else None,
+        "n_games": len(rows.game_ids) if config.data.kind == "branched" else None,
         "n_samples_by_provenance": {p: provenance.count(p) for p in PROVENANCES},
         "holdout_game_ids": holdout_ids,
         "constant_baseline": baselines,
         "epochs": [],
     }
     if config.data.kind == "branched":
-        summary["n_root_targets"] = dataset.n_root_targets
-        summary["n_dropped_empty_samples"] = dataset.n_dropped_empty
-        summary["dataset_sources"] = dataset.sources
-        for src in dataset.sources:
+        summary["n_root_targets"] = rows.n_root_targets
+        summary["n_dropped_empty_samples"] = rows.n_dropped_empty
+        summary["dataset_sources"] = rows.sources
+        for src in rows.sources:
             logger.info(
                 f"  {src['path']}: {src['records']} records -> {src['samples']} samples, "
                 f"{src['root_targets']} forced steps" + (" (forced step only)" if src["forced_step_only"] else "")
@@ -397,16 +441,24 @@ def train(
             epoch_l_v = epoch_l_q = 0.0
             by_prov = _zero_prov()
             n_batches = 0
-        for b, batch_idx in enumerate(
-            _shuffled_batches(len(dataset), config.data.batch_size, config.seed + epoch)
-        ):
+        for b, batch_idx in enumerate(_batches(config.seed + epoch)):
             if b < skip:
                 continue
             set_request_id(str(global_step))
             _set_lrs(global_step)
             optimizer.zero_grad()
             b_l_v = b_l_q = 0.0
-            for chunk_start in range(0, len(batch_idx), config.data.inner_batch_size):
+            for i in batch_idx if read_once else ():
+                reading = dataset[i]
+                l_v, l_q = value_regression_backward_read_once(
+                    backbone, reading, tokenizer, 1.0 / samples_per_batch, device
+                )
+                b_l_v += l_v
+                b_l_q += l_q
+                by_prov[reading.provenance]["l_v"] += l_v
+                by_prov[reading.provenance]["l_q"] += l_q
+                by_prov[reading.provenance]["n_samples"] += reading.n_samples
+            for chunk_start in () if read_once else range(0, len(batch_idx), config.data.inner_batch_size):
                 chunk_idx = batch_idx[chunk_start : chunk_start + config.data.inner_batch_size]
                 # One legs call per provenance group inside the chunk: the summed
                 # loss is the same as one call on the whole chunk (per-sample-equal

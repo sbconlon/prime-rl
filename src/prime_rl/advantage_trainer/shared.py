@@ -11,6 +11,7 @@ from __future__ import annotations
 import torch
 from torch import optim
 
+from prime_rl.advantage_server.action_advantage import tokenize_action
 from prime_rl.advantage_trainer._prof import prof
 from prime_rl.advantage_trainer.data import prepare_action_advantage_samples
 from prime_rl.orchestrator.value_networks import ValueNetworkBackbone
@@ -63,6 +64,34 @@ def value_regression_backward(
             sq = (q_pred - prep.q_plus_targets[d]) ** 2
             (sq * (w * chunk_scale)).backward()
             l_q_contrib += float(sq.detach().item()) * w * chunk_scale
+    return l_v_contrib, l_q_contrib
+
+
+def value_regression_backward_read_once(
+    backbone: ValueNetworkBackbone, reading, tokenizer, scale: float, device
+) -> tuple[float, float]:
+    """The same two losses as value_regression_backward for one `Reading`
+    (value_warmstart.data.ReadOnceDataset), with each context read once per network:
+    one V pass if any target labels V, and one Q+ pass for all actions. Backward runs
+    after each pass. Returns (l_v, l_q), already multiplied by `scale`."""
+    ids = torch.tensor(reading.token_ids, dtype=torch.long, device=device)
+    lengths, actions, v_t, v_w, q_t, q_w = zip(*reading.targets)
+    l_v_contrib = l_q_contrib = 0.0
+    if any(w != 0.0 for w in v_w):
+        with prof("advtrainer.read_once.v", sync_cuda=True):
+            v_all, _ = backbone.forward_v_all_positions(ids[None])
+            v = v_all[0, torch.tensor(lengths, device=device) - 1]
+            l_v = (torch.tensor(v_w, device=device) * (v - torch.tensor(v_t, device=device)) ** 2).sum()
+            (l_v * scale).backward()
+        l_v_contrib = float(l_v.detach().item()) * scale
+        del v_all, v, l_v
+    if any(w != 0.0 for w in q_w):
+        with prof("advtrainer.read_once.q", sync_cuda=True, D=len(actions)):
+            acts = [torch.tensor(tokenize_action(tokenizer, a), dtype=torch.long) for a in actions]
+            q = backbone.forward_q_plus_action_set(ids, acts, list(lengths))
+            l_q = (torch.tensor(q_w, device=device) * (q - torch.tensor(q_t, device=device)) ** 2).sum()
+            (l_q * scale).backward()
+        l_q_contrib = float(l_q.detach().item()) * scale
     return l_v_contrib, l_q_contrib
 
 

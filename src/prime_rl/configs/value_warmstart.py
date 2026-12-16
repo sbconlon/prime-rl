@@ -174,10 +174,30 @@ class WarmStartDataConfig(BaseConfig):
         ),
     ] = []
 
+    games_path: Annotated[
+        Path | None,
+        Field(
+            description=(
+                "JSON list of game ids (branched only): train on these games and no others. Every listed "
+                "game must be in the data."
+            )
+        ),
+    ] = None
+    read_once: Annotated[
+        bool,
+        Field(
+            description=(
+                "Branched only: read each context once. All forced actions of one state share one Q+ pass, a "
+                "trajectory takes one V pass and one Q+ pass. Same targets and weights as without it; "
+                "batch_size then counts readings, not samples, and inner_batch_size is not used."
+            )
+        ),
+    ] = False
+
     @model_validator(mode="after")
     def _branched_options(self) -> "WarmStartDataConfig":
-        if self.kind != "branched" and (self.extra or self.forced_step_only):
-            raise ValueError("extra and forced_step_only need kind = 'branched'")
+        if self.kind != "branched" and (self.extra or self.forced_step_only or self.games_path or self.read_once):
+            raise ValueError("extra, forced_step_only, games_path and read_once need kind = 'branched'")
         return self
 
 
