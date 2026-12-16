@@ -470,7 +470,10 @@ def score_states(
             row.update(scored=False, reason="no policy probabilities for this state")
             rows.append(row)
             continue
-        v, q_plus = value_fn(st.o_ids, st.admissible)
+        if getattr(value_fn, "needs_policy", False):
+            v, q_plus = value_fn(st.o_ids, st.admissible, pi_hat)
+        else:
+            v, q_plus = value_fn(st.o_ids, st.admissible)
         adv = rule_advantages(q_plus, v, pi_hat, margin=margin, anchor=anchor)
         i_taken = st.admissible.index(st.a_taken)
         top = max(range(len(adv)), key=lambda i: adv[i])
@@ -690,7 +693,9 @@ def build_value_fn(
     backbone.eval()
 
     @torch.no_grad()
-    def value_fn(o_ids: list[int], admissible: list[str]) -> tuple[float, list[float]]:
+    def value_fn(
+        o_ids: list[int], admissible: list[str], pi_hat: list[float] | None = None
+    ) -> tuple[float, list[float]]:
         o = torch.tensor([list(o_ids)], dtype=torch.long, device=device)
         v = float(backbone.forward_v(o)[0].float().item())
         if device.type == "cuda":
@@ -701,8 +706,13 @@ def build_value_fn(
             for a in admissible:
                 a_ids = torch.tensor([tokenize_action(tokenizer, a)], dtype=torch.long, device=device)
                 q.append(float(backbone.forward_q_plus_action(o, a_ids)[0].float().item()))
+        if backbone.centred:
+            # q holds raw action scores: Q+ = V + the score minus its mean under the policy
+            mean = sum(p * x for p, x in zip(pi_hat, q)) / sum(pi_hat)
+            q = [v + x - mean for x in q]
         return v, q
 
+    value_fn.needs_policy = backbone.centred
     return value_fn
 
 
@@ -893,9 +903,9 @@ def push_eval(config: PushEvalConfig) -> dict:
             device, dtype = torch.device("cpu"), torch.float32
         logger.info(f"Loading value backbone from {config.model.base_model_name} ({device}, {dtype})")
         base = AutoModel.from_pretrained(config.model.base_model_name, dtype=dtype)
-        backbone = ValueNetworkBackbone(base, lora_config=config.model.lora, polyak_tau=config.model.polyak_tau).to(
-            device=device, dtype=dtype
-        )
+        backbone = ValueNetworkBackbone(
+            base, lora_config=config.model.lora, polyak_tau=config.model.polyak_tau, centred=config.model.centred
+        ).to(device=device, dtype=dtype)
         load_warm_start(backbone, config.value_state)
         tokenizer = AutoTokenizer.from_pretrained(config.model.base_model_name)
         logger.info(f"Scoring {len(states)} gold states (policy probabilities from {nodes_dir})")

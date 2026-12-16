@@ -196,7 +196,7 @@ def test_trainer_config_passes_the_files_to_the_dataset(tmp_path):
     _write(old, [_trunk("g1"), _branch("g1", 1, 0.0)])
     _write(new, [_trunk("g2"), _branch("g2", 1, 1.0)])
     data = WarmStartDataConfig(path=old, kind="branched", extra=[{"path": new, "forced_step_only": True}])
-    ds, provenance, holdout = _load_dataset(SimpleNamespace(data=data))
+    ds, provenance, holdout = _load_dataset(SimpleNamespace(data=data, model=SimpleNamespace(centred=False)))
     assert [len(ds[i].decision_point_targets) for i in range(len(ds))] == [4, 3, 4, 1]
     assert provenance == ["trunk", "branch", "trunk", "branch"] and holdout == []
     with pytest.raises(ValueError, match="kind = 'branched'"):

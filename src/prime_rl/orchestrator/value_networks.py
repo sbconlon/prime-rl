@@ -67,6 +67,11 @@ class ValueNetworkConfig:
     base_model_name: str
     lora: LoRAConfig
     polyak_tau: float = 0.005
+    # One network (testbed architecture 2): V and the actions are read from the SAME
+    # adapter (slot 0), and Q+(o, a) = V(o) + f(o, a) - sum_b pi(b|o) f(o, b), with f
+    # from q_plus_head. The policy-weighted mean of Q+ is then V by construction. The
+    # Q+ adapter (slot 1) is not used. Warm start and push_eval only.
+    centred: bool = False
 
 
 class ValueHead(nn.Module):
@@ -86,6 +91,11 @@ class ValueHead(nn.Module):
 
     def forward(self, hidden: Tensor) -> Tensor:
         return self.linear(hidden).squeeze(-1)
+
+
+def centre(f: Tensor, pi: Tensor) -> Tensor:
+    """f minus its mean under the policy. f [A] raw action scores, pi [A] adding up to 1."""
+    return f - (pi.to(f) * f).sum()
 
 
 def _ensure_lora_globals(scaling: float) -> None:
@@ -147,8 +157,12 @@ class ValueNetworkBackbone(nn.Module):
         base_model: nn.Module,
         lora_config: LoRAConfig,
         polyak_tau: float = 0.005,
+        centred: bool = False,
     ):
         super().__init__()
+        self.centred = centred
+        # the adapter that reads the actions
+        self.q_slot = V_SLOT if centred else Q_PLUS_SLOT
 
         # MultiLoRALinear's __init__ reads from the global LoRA state, so it
         # must be initialized with the right shape (N_ADAPTERS=3) before we
@@ -220,6 +234,7 @@ class ValueNetworkBackbone(nn.Module):
             base_model=base_model,
             lora_config=config.lora,
             polyak_tau=config.polyak_tau,
+            centred=config.centred,
         )
 
     # -------------------------------------------------------------------
@@ -321,7 +336,7 @@ class ValueNetworkBackbone(nn.Module):
         # Standard causal: route the Q+ adapter but pass NO attention_mask, so the
         # base model applies its default self-inclusive causal mask. (Do not route
         # through _forward_base, which injects the strict-causal mask for Q_PLUS_SLOT.)
-        with _adapter_routing(Q_PLUS_SLOT, batch * seq):
+        with _adapter_routing(self.q_slot, batch * seq):
             output = self.base_model(full_ids)
         hidden = output.last_hidden_state  # [batch, seq, hidden]
         if action_lengths is None:
@@ -356,11 +371,42 @@ class ValueNetworkBackbone(nn.Module):
         Returns:
             [len(action_ids_list)]
         """
+        if not action_ids_list:
+            return torch.empty(0, device=context_ids.device)
+        hidden, ends = self._read_context_and_actions(context_ids, action_ids_list, context_lengths)
+        return self.q_plus_head(hidden[ends])
+
+    def forward_centred(
+        self, context_ids: Tensor, states: list[tuple[int, list[Tensor], Tensor]]
+    ) -> tuple[Tensor, list[Tensor]]:
+        """One pass for V and the centred advantages (training path, centred = True).
+
+        Args:
+            context_ids: [c_len], a trajectory or the context of one state.
+            states: (context length n, the token ids of ALL available actions of that
+                state, the policy's probabilities of them, adding up to 1).
+        Returns:
+            V after every context token [c_len], and per state the advantages
+            f(o, a) - sum_b pi(b|o) f(o, b). Both float32: the differences between
+            actions are smaller than bfloat16 can hold next to a value near 1.
+        """
+        if not self.centred:
+            raise ValueError("forward_centred needs a backbone with centred = True")
+        acts = [a for _, actions, _ in states for a in actions]
+        lengths = [n for n, actions, _ in states for _ in actions]
+        hidden, ends = self._read_context_and_actions(context_ids, acts, lengths)
+        v = self.v_head(hidden[: context_ids.reshape(-1).shape[0]]).float()
+        raw = self.q_plus_head(hidden[ends]).float().split([len(actions) for _, actions, _ in states])
+        return v, [centre(f, pi) for f, (_, _, pi) in zip(raw, states)]
+
+    def _read_context_and_actions(
+        self, context_ids: Tensor, action_ids_list: list[Tensor], context_lengths: list[int] | None = None
+    ) -> tuple[Tensor, Tensor]:
+        """The block-masked pass behind forward_q_plus_action_set. Returns the hidden
+        states [c_len + all action tokens, hidden] and the index of each action's end."""
         ctx = context_ids.reshape(-1)
         device = ctx.device
         c_len = int(ctx.shape[0])
-        if not action_ids_list:
-            return torch.empty(0, device=device)
         lengths = [c_len] * len(action_ids_list) if context_lengths is None else list(context_lengths)
         if len(lengths) != len(action_ids_list):
             raise ValueError("one context length per action")
@@ -386,15 +432,14 @@ class ValueNetworkBackbone(nn.Module):
         attn_dtype = next(self.base_model.parameters()).dtype
         mask = torch.zeros(total, total, dtype=attn_dtype, device=device)
         mask.masked_fill_(~keep, torch.finfo(attn_dtype).min)
-        with _adapter_routing(Q_PLUS_SLOT, total):
+        with _adapter_routing(self.q_slot, total):
             output = self.base_model(
                 torch.cat([ctx, *acts]).unsqueeze(0),
                 attention_mask=mask[None, None],
                 position_ids=position_ids.unsqueeze(0),
                 use_cache=False,
             )
-        hidden = output.last_hidden_state[0, torch.tensor(terminals, device=device), :]
-        return self.q_plus_head(hidden)
+        return output.last_hidden_state[0], torch.tensor(terminals, device=device)
 
     def forward_q_plus_action_shared_o(
         self,
@@ -435,7 +480,7 @@ class ValueNetworkBackbone(nn.Module):
 
         # Prefill o once under the Q+ adapter, capturing the standard-causal KV cache.
         o_cache = DynamicCache()
-        with _adapter_routing(Q_PLUS_SLOT, o_len):
+        with _adapter_routing(self.q_slot, o_len):
             self.base_model(observation_ids, past_key_values=o_cache, use_cache=True)
         # Snapshot the per-layer o keys/values (shared, read-only across actions:
         # DynamicCache.update concatenates into fresh tensors, never mutating these).
@@ -451,7 +496,7 @@ class ValueNetworkBackbone(nn.Module):
             for i, (k, v) in enumerate(o_layers):
                 cache.update(k, v, i)
             pos = torch.arange(o_len, o_len + a_len, device=device).unsqueeze(0)
-            with _adapter_routing(Q_PLUS_SLOT, a_len):
+            with _adapter_routing(self.q_slot, a_len):
                 out = self.base_model(
                     a_ids_t,
                     past_key_values=cache,
@@ -492,6 +537,8 @@ class ValueNetworkBackbone(nn.Module):
             forward_q_plus_action_batched_kernel,
         )
 
+        if self.centred:
+            raise NotImplementedError("the batched kernel reads the Q+ adapter; use forward_q_plus_action_shared_o")
         if observation_ids.dim() == 1:
             observation_ids = observation_ids.unsqueeze(0)
         device = observation_ids.device

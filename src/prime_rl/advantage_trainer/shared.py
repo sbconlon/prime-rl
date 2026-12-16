@@ -74,6 +74,8 @@ def value_regression_backward_read_once(
     (value_warmstart.data.ReadOnceDataset), with each context read once per network:
     one V pass if any target labels V, and one Q+ pass for all actions. Backward runs
     after each pass. Returns (l_v, l_q), already multiplied by `scale`."""
+    if backbone.centred:
+        return _centred_backward_read_once(backbone, reading, tokenizer, scale, device)
     ids = torch.tensor(reading.token_ids, dtype=torch.long, device=device)
     lengths, actions, v_t, v_w, q_t, q_w = zip(*reading.targets)
     l_v_contrib = l_q_contrib = 0.0
@@ -93,6 +95,48 @@ def value_regression_backward_read_once(
             (l_q * scale).backward()
         l_q_contrib = float(l_q.detach().item()) * scale
     return l_v_contrib, l_q_contrib
+
+
+def _centred_backward_read_once(
+    backbone: ValueNetworkBackbone, reading, tokenizer, scale: float, device
+) -> tuple[float, float]:
+    """The two losses when V and Q+ are one network: Q+(o, a) = V(o) + centred advantage.
+
+    * An action target needs the policy's probabilities of all available actions
+      (reading.policy). Its error reaches V as well: the policy-weighted mean of the
+      action values IS the state's value.
+    * A turn without them trains V alone. The played action is then a draw from the
+      policy, and centring on that one draw gives Q+ = V: the target says nothing
+      about the advantage.
+
+    One pass for everything. Returns (l_v, l_q), already multiplied by `scale`."""
+    ids = torch.tensor(reading.token_ids, dtype=torch.long, device=device)
+    q_rows = [t for t in reading.targets if t[5] != 0.0 and t[0] in reading.policy]
+    v_rows = [t for t in reading.targets if t[3] != 0.0]
+    if not q_rows and not v_rows:
+        return 0.0, 0.0
+    turns = sorted({t[0] for t in q_rows})
+    with prof("advtrainer.read_once.centred", sync_cuda=True, D=len(turns)):
+        if turns:
+            states = [
+                (
+                    n,
+                    [torch.tensor(tokenize_action(tokenizer, a), dtype=torch.long) for a in reading.policy[n][0]],
+                    torch.tensor(reading.policy[n][1], dtype=torch.float32, device=device),
+                )
+                for n in turns
+            ]
+            v_all, adv = backbone.forward_centred(ids, states)
+        else:
+            v_all, adv = backbone.forward_v_all_positions(ids[None])[0][0].float(), []
+        l_v = l_q = v_all.new_zeros(())
+        for n, _, g, w, _, _ in v_rows:
+            l_v = l_v + w * (v_all[n - 1] - g) ** 2
+        of_turn = dict(zip(turns, adv))
+        for n, a, _, _, g, w in q_rows:
+            l_q = l_q + w * (v_all[n - 1] + of_turn[n][reading.policy[n][0].index(a)] - g) ** 2
+        ((l_v + l_q) * scale).backward()
+    return float(l_v.detach()) * scale, float(l_q.detach()) * scale
 
 
 class MasterWeightAdamW:

@@ -582,7 +582,7 @@ def test_push_eval_scores_both_sides_and_judges_the_line_in_context(tmp_path, mo
             (d / f"t{t}.json").write_text(json.dumps(node))
 
     class Backbone:
-        def __init__(self, base, lora_config=None, polyak_tau=0.0):
+        def __init__(self, base, lora_config=None, polyak_tau=0.0, centred=False):
             pass
 
         def to(self, **kw):
@@ -734,7 +734,7 @@ def test_push_eval_rows_from_rereads_a_scoring_without_the_networks(tmp_path, mo
             (d / f"t{t}.json").write_text(json.dumps(node))
 
     class Backbone:
-        def __init__(self, base, lora_config=None, polyak_tau=0.0):
+        def __init__(self, base, lora_config=None, polyak_tau=0.0, centred=False):
             pass
 
         def to(self, **kw):

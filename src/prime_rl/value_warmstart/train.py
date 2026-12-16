@@ -109,6 +109,7 @@ def _load_dataset(config: WarmStartTrainConfig):
             forced_step_only=config.data.forced_step_only,
             extra=[(e.path, e.forced_step_only) for e in config.data.extra],
             only_games=only,
+            with_policy=config.model.centred,
         )
         if only is not None and ds.game_ids != only:
             raise ValueError(f"{len(only - ds.game_ids)} of the {len(only)} games in games_path are not in the data")
@@ -179,6 +180,8 @@ def train(
     (tests: the tiny CPU backbone); otherwise they are built from config.model.
     Returns the final summary dict (also written to output_dir/summary.json)."""
     logger = setup_logger(config.log.level)
+    if config.model.centred and not config.data.read_once:
+        raise ValueError("model.centred needs data.read_once: all actions of a state share one pass")
 
     if torch.cuda.is_available():
         device = torch.device("cuda")
@@ -196,10 +199,12 @@ def train(
         )
         base = AutoModel.from_pretrained(config.model.base_model_name, dtype=dtype)
         backbone = ValueNetworkBackbone(
-            base, lora_config=config.model.lora, polyak_tau=config.model.polyak_tau
+            base, lora_config=config.model.lora, polyak_tau=config.model.polyak_tau, centred=config.model.centred
         ).to(device=device, dtype=dtype)
     else:
         device = next(backbone.parameters()).device
+    if backbone.centred != config.model.centred:
+        raise ValueError("the injected backbone and the config disagree about model.centred")
     if tokenizer is None:
         tokenizer = AutoTokenizer.from_pretrained(config.model.base_model_name)
     # float32 master weights + float32 AdamW state: with bfloat16 parameters the
@@ -238,6 +243,15 @@ def train(
             f"Read once: {len(rows)} samples -> {len(dataset)} readings a pass {dataset.counts()} "
             f"(later turns thinned by {thin})"
         )
+        if config.model.centred:
+            lost, forced = rows.n_roots_without_policy, rows.n_root_targets
+            known, every = dataset.action_targets()
+            logger.info(
+                f"Centred on the policy: {known} of {every} action targets a pass have the policy's "
+                f"probabilities; the others train V alone. Forced steps without them: {lost} of {forced}"
+            )
+            if lost > 0.02 * forced:
+                raise ValueError(f"{lost} of {forced} forced steps have no policy probabilities")
 
     def _batches(epoch: int) -> Iterator[list[int]]:
         if read_once:
