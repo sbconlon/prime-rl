@@ -244,6 +244,29 @@ def test_score_states_verdicts():
     assert by["g1"]["lifted"] == "go to dresser 1" and by["g1"]["lift"] is False and by["g1"]["lift_weak"] is False
 
 
+def test_harm_is_a_push_that_lowers_the_win_rate_not_a_push_between_ties():
+    won, lost = [1.0] * 4, [0.0] * 4
+
+    def score(returns, q, **kw):
+        (row,) = score_states([_state(returns)], _values(q), lambda st: PEAKED, **kw)
+        assert row["kind"] == "fine"
+        return row
+
+    to_drawer = {"go to desk 1": 0.3, "open drawer 1": 0.9, "go to dresser 1": 0.3, "take pen 1": 0.3}
+    # everything wins: the played action is pushed down towards an equally good one
+    tie = score({a: won for a in ADM}, to_drawer)
+    assert tie["harm_pushed_down"] is True and tie["harm"] is False and tie["gain"] == pytest.approx(0.0, abs=1e-9)
+    # the same push towards a losing action is harm
+    bad = score({a: lost for a in ADM} | {"go to desk 1": won}, to_drawer)
+    assert bad["pushed_down"] is True and bad["harm"] is True and bad["gain"] < -0.3
+    # the most-lifted action ties, but the push also feeds losing ones: the whole push decides
+    both = {"go to desk 1": 0.3, "open drawer 1": 0.9, "go to dresser 1": 0.85, "take pen 1": 0.85}
+    mixed = score({a: lost for a in ADM} | {"go to desk 1": won, "open drawer 1": won}, both)
+    assert mixed["lifted"] == "open drawer 1" and mixed["harm"] is True
+    # a loss within the tolerance is not counted
+    assert score({a: lost for a in ADM} | {"go to desk 1": won}, to_drawer, harm_loss=0.99)["harm"] is False
+
+
 def test_score_states_without_policy_probabilities():
     st = _state({a: [0.0, 0.0] for a in ADM})
     (row,) = score_states([st], _values({a: 0.3 for a in ADM}), lambda st: None)
@@ -590,11 +613,13 @@ def test_push_eval_scores_both_sides_and_judges_the_line_in_context(tmp_path, mo
     inc, gone = payload["by_task"]["in_context"], payload["by_task"]["gone"]
     assert (inc["states"], gone["states"]) == (3, 3)
     assert inc["catch"]["rate"] == 1.0 and inc["lift"]["rate"] == 1.0 and inc["harm"]["rate"] is None
-    assert gone["harm"]["rate"] == 1.0 and gone["harm"]["n"] == 3 and gone["catch"]["rate"] is None
+    # nothing wins after the drop: the push moves weight between equally bad actions, a tie
+    assert gone["harm"]["rate"] == 0.0 and gone["harm"]["n"] == 3 and gone["catch"]["rate"] is None
+    assert gone["harm_pushed_down"] == 1.0 and gone["gain_per_state"] == 0.0 and inc["gain_per_state"] > 0.2
     verdict = payload["verdict"]
     assert verdict["basis"] == "task_in_context"
     assert verdict["catch"] == inc["catch"] and verdict["quiet"] == gone["harm"]
-    assert verdict["passed"] is inc["passed"] and verdict["quiet_passed"] is False
+    assert verdict["passed"] is inc["passed"] and verdict["quiet_passed"] is True
     # the all-states summary is still there, and the per-folder split has an in-context twin
     assert payload["summary"]["harm"]["n"] == 3 and payload["summary"]["catch"]["n"] == 3
     assert payload["by_source"]["heldout"]["states"] == 6

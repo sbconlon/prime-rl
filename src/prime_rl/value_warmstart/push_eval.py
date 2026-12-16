@@ -19,9 +19,13 @@ For a value network the advantage rule is applied exactly as the Advantage Serve
 applies it (cleared regrets with a margin, anchored target, difference form), with
 the policy's probabilities taken from the node file the collect wrote. Then:
 
-* harm  -- fine states where the played action is pushed down (reported also
-           for its two halves: "dead" states, where no labelled action ever won,
-           and "live" ones, where the played action wins and nothing beats it);
+* harm  -- fine states where the push as a whole lowers the win rate: the sum
+           over labelled actions of push x win rate is below -harm_loss. A push
+           between equally good actions adds zero, so ties are not harm (decided
+           2026-12-15). Before that, harm was "the played action is pushed down";
+           that number is kept beside it as `harm_pushed_down`. Both are reported
+           also for their two halves: "dead" states, where no labelled action ever
+           won, and "live" ones, where the played action wins and nothing beats it;
 * catch -- beaten states where the played action is pushed down;
 * lift  -- beaten states where the most-lifted action is clearly better.
 
@@ -135,6 +139,9 @@ class PushEvalConfig(BaseConfig):
     margin: Annotated[float, Field(ge=0.0, description="delta: regret at or below it counts as zero.")] = 0.10
     anchor: Annotated[float, Field(gt=0.0, description="kappa: votes held by the current policy.")] = 0.3
     eps: Annotated[float, Field(ge=0.0, description="An advantage larger than this in size is a push.")] = 0.05
+    harm_loss: Annotated[
+        float, Field(ge=0.0, description="Harm: the push lowers the expected win rate by more than this.")
+    ] = 0.05
     # --- the truth ---
     min_replays: Annotated[int, Field(ge=1, description="Replays an action needs before its win rate counts.")] = 2
     clear_gap: Annotated[
@@ -412,11 +419,20 @@ def _truth_row(st: GoldState, truth: Truth) -> dict:
     }
 
 
-def _verdicts(truth: Truth, pushed_down: bool, lifted: str | None) -> dict:
-    """The three verdicts of one state (None where a verdict does not apply)."""
+def push_gain(adv: list[float], admissible: list[str], rates: dict[str, float]) -> float:
+    """What the push does to the win rate, to first order: the sum over labelled
+    actions of push x win rate. Moving weight between equally good actions adds 0."""
+    return sum(p * rates[a] for p, a in zip(adv, admissible) if a in rates)
+
+
+def _verdicts(truth: Truth, pushed_down: bool, lifted: str | None, gain: float, harm_loss: float) -> dict:
+    """The verdicts of one state (None where a verdict does not apply)."""
     beaten = truth.kind == "beaten"
+    fine = truth.kind == "fine"
     return {
-        "harm": pushed_down if truth.kind == "fine" else None,
+        "gain": gain,
+        "harm": (gain < -harm_loss) if fine else None,
+        "harm_pushed_down": pushed_down if fine else None,
         "catch": pushed_down if beaten else None,
         "lift": (lifted in truth.better) if beaten else None,
         "lift_weak": (lifted is not None and truth.rates.get(lifted, -1.0) > (truth.rate_taken or 0.0))
@@ -437,6 +453,7 @@ def score_states(
     margin: float = 0.10,
     anchor: float = 0.3,
     eps: float = 0.05,
+    harm_loss: float = 0.05,
     min_replays: int = 2,
     clear_gap: float = 0.5,
     fine_gap: float = 0.0,
@@ -468,7 +485,7 @@ def score_states(
             adv_taken=adv[i_taken],
             pushed_down=pushed_down,
             lifted=lifted,
-            **_verdicts(truth, pushed_down, lifted),
+            **_verdicts(truth, pushed_down, lifted, push_gain(adv, st.admissible, truth.rates), harm_loss),
         )
         rows.append(row)
     return rows
@@ -478,6 +495,7 @@ def rescore_states(
     states: list[GoldState],
     earlier_rows: list[dict],
     *,
+    harm_loss: float = 0.05,
     min_replays: int = 2,
     clear_gap: float = 0.5,
     fine_gap: float = 0.0,
@@ -503,7 +521,10 @@ def rescore_states(
             row.update(
                 scored=True,
                 **{k: old[k] for k in NETWORK_KEYS},
-                **_verdicts(truth, bool(old["pushed_down"]), old["lifted"]),
+                **_verdicts(
+                    truth, bool(old["pushed_down"]), old["lifted"],
+                    push_gain(old["adv"], st.admissible, truth.rates), harm_loss,
+                ),
             )
         rows.append(row)
     return rows
@@ -609,6 +630,9 @@ def summarize(
         verdicts[key] = verdict
     lift_weak, _ = _rate(scored, "lift_weak")
     out["lift_weak"] = lift_weak
+    out["harm_pushed_down"], _ = _rate(scored, "harm_pushed_down")
+    gains = [r["gain"] for r in scored if r.get("gain") is not None]
+    out["gain_per_state"] = (sum(gains) / len(gains)) if gains else None
     helpful = sum(1 for r in scored if r.get("catch"))
     harmful = sum(1 for r in scored if r.get("harm"))
     out["helpful_pushes"] = helpful
@@ -790,6 +814,7 @@ def push_eval(config: PushEvalConfig) -> dict:
             "margin": config.margin,
             "anchor": config.anchor,
             "eps": config.eps,
+            "harm_loss": config.harm_loss,
             "include_trunk": config.include_trunk,
             "max_replays": config.max_replays,
             "game_stride": config.game_stride,
@@ -833,7 +858,7 @@ def push_eval(config: PushEvalConfig) -> dict:
         written: list[str] = []
         for src in config.rows_from:
             earlier = json.loads(Path(src).read_text(encoding="utf-8"))
-            rows = rescore_states(states, earlier.get("states") or [], **truth_kw)
+            rows = rescore_states(states, earlier.get("states") or [], harm_loss=config.harm_loss, **truth_kw)
             part = {
                 **payload,
                 "rows_from": str(src),
@@ -871,6 +896,7 @@ def push_eval(config: PushEvalConfig) -> dict:
             margin=config.margin,
             anchor=config.anchor,
             eps=config.eps,
+            harm_loss=config.harm_loss,
             **truth_kw,
         )
         payload["value_state"] = str(config.value_state)
