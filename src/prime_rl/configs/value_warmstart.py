@@ -104,6 +104,16 @@ class ExtraDataConfig(BaseConfig):
         bool,
         Field(description="From each forced episode of this file keep only the forced step's target."),
     ] = False
+    thin_later_turns: Annotated[
+        int,
+        Field(
+            ge=1,
+            description=(
+                "With read_once: deal the turns after the forced steps of this file into N parts, use one part "
+                "per pass and weight it N times. Same expected gradient at a fraction of the cost."
+            ),
+        ),
+    ] = 1
 
 
 class WarmStartDataConfig(BaseConfig):
@@ -174,6 +184,16 @@ class WarmStartDataConfig(BaseConfig):
         ),
     ] = []
 
+    thin_later_turns: Annotated[
+        int,
+        Field(
+            ge=1,
+            description=(
+                "With read_once: deal the turns after the forced steps of this file into N parts, use one part "
+                "per pass and weight it N times. Same expected gradient at a fraction of the cost."
+            ),
+        ),
+    ] = 1
     games_path: Annotated[
         Path | None,
         Field(
@@ -198,6 +218,8 @@ class WarmStartDataConfig(BaseConfig):
     def _branched_options(self) -> "WarmStartDataConfig":
         if self.kind != "branched" and (self.extra or self.forced_step_only or self.games_path or self.read_once):
             raise ValueError("extra, forced_step_only, games_path and read_once need kind = 'branched'")
+        if not self.read_once and (self.thin_later_turns > 1 or any(e.thin_later_turns > 1 for e in self.extra)):
+            raise ValueError("thin_later_turns needs read_once = true")
         return self
 
 
@@ -312,6 +334,9 @@ class WarmStartTrainConfig(BaseConfig):
             ),
         ),
     ] = 0
+    milestone_each_pass: Annotated[
+        bool, Field(description="Also keep a permanent weights-only copy at the end of every pass over the data.")
+    ] = False
     milestone_contrast: Annotated[
         bool,
         Field(

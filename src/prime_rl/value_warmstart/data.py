@@ -4,6 +4,7 @@ build_warmstart_samples to produce a flat list of AdvantageTrainingSamples
 
 from __future__ import annotations
 
+import random
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -82,6 +83,7 @@ class BranchedDataset:
         self.game_ids: set[str] = set()
         self._samples: list[AdvantageTrainingSample] = []
         self.provenance: list[str] = []
+        self.source_of: list[int] = []  # which file each sample came from (row of `sources`)
         self.holdout_game_ids: set[str] = set()
         self.n_records = 0
         self.n_holdout_records = 0
@@ -160,6 +162,7 @@ class BranchedDataset:
                     continue
                 self._samples.append(s)
                 self.provenance.append(prov)
+                self.source_of.append(len(self.sources))
 
     def __len__(self) -> int:
         return len(self._samples)
@@ -175,36 +178,47 @@ class Reading:
     target = (context length, action text, v_target, v_weight, q_target, q_weight):
     V is read at the last token of the context, Q+ at the end of the action placed
     behind it. Weights are in units of one sample: a sample with K targets gives
-    each of them 1/K, as value_regression_backward does."""
+    each of them 1/K, as value_regression_backward does. `weight` is the sum of the
+    sample shares in this reading."""
 
     token_ids: list[int]
     targets: list[tuple[int, str, float, float, float, float]]
-    n_samples: int
+    weight: float
     provenance: str
+    stratum: tuple[int, int]
+
+
+FORCED, TRUNK, LATER = 0, 1, 2
 
 
 class ReadOnceDataset:
     """The samples of a BranchedDataset regrouped so that no context is read twice.
 
-    * Forced steps from the same context (all actions tried in one state, and their
-      replays) become ONE reading. Their V target has weight 0, so V is not read.
-    * Every other sample keeps its own reading: the trajectory up to its last
-      decision point, with one target per turn.
+    * FORCED: the forced steps from one context (all actions tried in one state, and
+      their replays) become ONE reading. Their V target has weight 0: V is not read.
+    * TRUNK: each sample of ordinary play is one reading, with one target per turn.
+    * LATER: the turns after a forced step, one reading per sample.
 
-    The objective is unchanged: the same targets with the same weights. What changes
-    is which of them share an optimizer step.
+    The objective is that of the samples: the same targets with the same weights. What
+    changes is which of them share an optimizer step.
+
+    `thin` (one number per source file, default 1): the LATER readings of that file are
+    dealt into `thin` equal parts and each pass takes the next part, with its weights
+    multiplied by `thin`. The expected gradient stays the same at a fraction of the
+    cost; only the sampling noise of these turns grows. Call set_epoch before a pass.
     """
 
-    def __init__(self, rows: BranchedDataset):
-        self.rows = rows
-        self.items: list[Reading] = []
-        by_context: dict[tuple[int, ...], Reading] = {}
-        for sample, prov in zip(rows._samples, rows.provenance):
+    def __init__(self, rows: BranchedDataset, thin: list[int] | None = None, seed: int = 0):
+        thin = list(thin or [1] * len(rows.sources))
+        if len(thin) != len(rows.sources) or min(thin) < 1:
+            raise ValueError(f"thin must give a number >= 1 for each of the {len(rows.sources)} files")
+        fixed: list[Reading] = []
+        later: list[list[Reading]] = [[] for _ in thin]
+        by_context: dict[tuple[int, tuple[int, ...]], Reading] = {}
+        for sample, prov, src in zip(rows._samples, rows.provenance, rows.source_of):
             n_prompt = len(sample.prompt_ids)
-            dpts = sample.decision_point_targets
-            share = 1.0 / len(dpts)
-            end = n_prompt + max(d.response_start for d in dpts)
-            ids = (list(sample.prompt_ids) + list(sample.completion_ids))[:end]
+            ids = list(sample.prompt_ids) + list(sample.completion_ids)
+            share = 1.0 / len(sample.decision_point_targets)
             targets = [
                 (
                     n_prompt + d.response_start,
@@ -214,20 +228,42 @@ class ReadOnceDataset:
                     float(d.q_plus_target),
                     float(d.q_weight) * share,
                 )
-                for d in dpts
+                for d in sample.decision_point_targets
             ]
-            if len(dpts) == 1 and float(dpts[0].v_weight) == 0.0:
-                key = tuple(ids)
-                if key in by_context:
-                    by_context[key].targets.extend(targets)
-                    by_context[key].n_samples += 1
-                    continue
-                by_context[key] = item = Reading(ids, targets, 1, prov)
-            else:
-                item = Reading(ids, targets, 1, prov)
-            self.items.append(item)
-        # one stratum for the states with many actions, one for the trajectories
-        self.strata = [0 if all(t[3] == 0.0 for t in it.targets) else 1 for it in self.items]
+            if prov == "branch" and targets[0][3] == 0.0:
+                root, targets = targets[0], targets[1:]
+                key = (src, tuple(ids[: root[0]]))
+                if key not in by_context:
+                    by_context[key] = Reading(ids[: root[0]], [], 0.0, prov, (FORCED, src))
+                    fixed.append(by_context[key])
+                by_context[key].targets.append(root)
+                by_context[key].weight += share
+            if targets:
+                kind = TRUNK if prov == "trunk" else LATER
+                end = max(t[0] for t in targets)
+                item = Reading(ids[:end], targets, share * len(targets), prov, (kind, src))
+                (later[src] if kind == LATER else fixed).append(item)
+        self._fixed = fixed
+        self._parts: list[list[list[Reading]]] = []
+        for src, (items, k) in enumerate(zip(later, thin)):
+            random.Random(f"{seed}-{src}").shuffle(items)
+            size = len(items) // k
+            if items and not size:
+                raise ValueError(f"file {src}: {len(items)} later-turn readings cannot be dealt into {k} parts")
+            for it in items if k > 1 else ():
+                it.weight *= k
+                it.targets = [(n, a, v, vw * k, q, qw * k) for n, a, v, vw, q, qw in it.targets]
+            self._parts.append([items[i * size : (i + 1) * size] for i in range(k)])
+        self.set_epoch(0)
+
+    def set_epoch(self, epoch: int) -> None:
+        """Choose the parts of the thinned turns for this pass. The length never changes."""
+        self.items = self._fixed + [it for parts in self._parts for it in parts[epoch % len(parts)]]
+        self.strata = [it.stratum for it in self.items]
+
+    def counts(self) -> dict[str, int]:
+        kinds = [s[0] for s in self.strata]
+        return {"forced_states": kinds.count(FORCED), "trunk": kinds.count(TRUNK), "later_turns": kinds.count(LATER)}
 
     def __len__(self) -> int:
         return len(self.items)

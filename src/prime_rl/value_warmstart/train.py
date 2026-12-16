@@ -70,7 +70,7 @@ def _shuffled_batches(n: int, batch_size: int, seed: int) -> Iterator[list[int]]
         yield perm[start : start + batch_size]
 
 
-def _even_batches(strata: list[int], batch_size: int, seed: int) -> Iterator[list[int]]:
+def _even_batches(strata: list, batch_size: int, seed: int) -> Iterator[list[int]]:
     """Like _shuffled_batches, but every stratum is spread evenly over the epoch, so
     each batch holds close to the same mix. With few, heavy readings (one state with
     all its actions) a plain shuffle gives some batches three and others none."""
@@ -232,17 +232,18 @@ def train(
     rows = dataset
     read_once = config.data.read_once
     if read_once:
-        dataset = ReadOnceDataset(rows)
-        many = dataset.strata.count(0)
+        thin = [config.data.thin_later_turns, *(e.thin_later_turns for e in config.data.extra)]
+        dataset = ReadOnceDataset(rows, thin, config.seed)
         logger.info(
-            f"Read once: {len(rows)} samples -> {len(dataset)} readings ({many} states with all their forced "
-            f"actions, {len(dataset) - many} trajectories)"
+            f"Read once: {len(rows)} samples -> {len(dataset)} readings a pass {dataset.counts()} "
+            f"(later turns thinned by {thin})"
         )
 
-    def _batches(epoch_seed: int) -> Iterator[list[int]]:
+    def _batches(epoch: int) -> Iterator[list[int]]:
         if read_once:
-            return _even_batches(dataset.strata, config.data.batch_size, epoch_seed)
-        return _shuffled_batches(len(dataset), config.data.batch_size, epoch_seed)
+            dataset.set_epoch(epoch)
+            return _even_batches(dataset.strata, config.data.batch_size, config.seed + epoch)
+        return _shuffled_batches(len(dataset), config.data.batch_size, config.seed + epoch)
 
     # Checkpointing. Two artifacts, both written at every checkpoint (every
     # config.ckpt_every_steps optimizer steps and at each epoch end):
@@ -295,6 +296,7 @@ def train(
         "n_samples": len(rows),
         "read_once": read_once,
         "n_readings": len(dataset) if read_once else None,
+        "readings": dataset.counts() if read_once else None,
         "n_games": len(rows.game_ids) if config.data.kind == "branched" else None,
         "n_samples_by_provenance": {p: provenance.count(p) for p in PROVENANCES},
         "holdout_game_ids": holdout_ids,
@@ -373,7 +375,7 @@ def train(
     gate_dir = Path(config.output_dir) / "gate"
     milestone_manager = None
     milestone_pairs: list = []
-    if milestone_every:
+    if milestone_every or config.milestone_each_pass:
         milestone_manager = AdvantageCheckpointManager(milestone_dir, CheckpointConfig(skip_optimizer=True))
         if config.milestone_contrast and config.data.kind == "branched":
             ids = _load_holdout_ids(config.data.holdout_ids_path)
@@ -386,7 +388,12 @@ def train(
             if not milestone_pairs:
                 logger.warning("milestone_contrast: no held-out contrast pairs; milestones keep weights only")
         logger.info(
-            f"Milestones every {milestone_every} optimizer steps: weights kept under {milestone_dir}"
+            "Milestones "
+            + " and ".join(
+                ([f"every {milestone_every} optimizer steps"] if milestone_every else [])
+                + (["after each pass"] if config.milestone_each_pass else [])
+            )
+            + f": weights kept under {milestone_dir}"
             + (f", {len(milestone_pairs)} held-out contrast pairs scored" if milestone_pairs else "")
         )
     last_ckpt_step = global_step
@@ -416,7 +423,9 @@ def train(
             fh.write(json.dumps(row, sort_keys=True) + "\n")
         logger.success(msg)
 
-    def _maybe_milestone(step_now: int, epoch_now: int, run_l_v: float, run_l_q: float) -> None:
+    def _maybe_milestone(
+        step_now: int, epoch_now: int, run_l_v: float, run_l_q: float, end_of_pass: bool = False
+    ) -> None:
         # Called after every checkpoint: due at the first checkpoint at or after each
         # multiple of milestone_every, and at the final step.
         nonlocal last_ckpt_step
@@ -424,7 +433,7 @@ def train(
             step_now // milestone_every > last_ckpt_step // milestone_every or step_now >= total_steps
         )
         last_ckpt_step = step_now
-        if due:
+        if due or (end_of_pass and config.milestone_each_pass):
             _milestone(step_now, epoch_now, run_l_v, run_l_q)
 
     for epoch in range(start_epoch, config.max_epochs):
@@ -441,7 +450,7 @@ def train(
             epoch_l_v = epoch_l_q = 0.0
             by_prov = _zero_prov()
             n_batches = 0
-        for b, batch_idx in enumerate(_batches(config.seed + epoch)):
+        for b, batch_idx in enumerate(_batches(epoch)):
             if b < skip:
                 continue
             set_request_id(str(global_step))
@@ -457,7 +466,7 @@ def train(
                 b_l_q += l_q
                 by_prov[reading.provenance]["l_v"] += l_v
                 by_prov[reading.provenance]["l_q"] += l_q
-                by_prov[reading.provenance]["n_samples"] += reading.n_samples
+                by_prov[reading.provenance]["n_samples"] += reading.weight
             for chunk_start in () if read_once else range(0, len(batch_idx), config.data.inner_batch_size):
                 chunk_idx = batch_idx[chunk_start : chunk_start + config.data.inner_batch_size]
                 # One legs call per provenance group inside the chunk: the summed
@@ -528,7 +537,7 @@ def train(
             global_step, epoch + 1, 0,
             {"epoch_l_v": 0.0, "epoch_l_q": 0.0, "by_prov": _zero_prov(), "n_batches": 0},
         )
-        _maybe_milestone(global_step, epoch, epoch_l_v / max(n_batches, 1), epoch_l_q / max(n_batches, 1))
+        _maybe_milestone(global_step, epoch, epoch_l_v / max(n_batches, 1), epoch_l_q / max(n_batches, 1), end_of_pass=True)
         epoch_summary = {
             "epoch": epoch,
             "steps": n_batches,
