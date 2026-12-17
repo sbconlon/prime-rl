@@ -160,6 +160,25 @@ def test_the_stage_learns_and_leaves_v_exactly_alone(tmp_path):
     assert score(again)[1] == pytest.approx(score(new)[1], abs=1e-5)
 
 
+def test_large_readings_are_split_without_changing_the_gradient(tmp_path, monkeypatch):
+    items = [(1, "a", (0,) * n) for n in (3, 4, 2, 9, 1, 1)]
+    groups = tr._in_groups(items, 7)
+    assert [[len(i[2]) for i in g] for g in groups] == [[3, 4], [2], [9], [1, 1]] and tr._in_groups([], 7) == []
+    _file(tmp_path)
+    first, _ = _run(tmp_path, "whole", 1)
+    calls, plain = [], ValueNetworkBackbone.next_observation_loss
+    monkeypatch.setattr(
+        ValueNetworkBackbone, "next_observation_loss", lambda *a: calls.append(len(a[2])) or plain(*a)
+    )
+    monkeypatch.setattr(tr, "NEXT_OBS_TOKENS_AT_ONCE", 3)
+    second, _ = _run(tmp_path, "split", 1)
+    assert max(calls) == 1
+    kept = [torch.load(tmp_path / f"{d}/next_observation/checkpoints/step_0/trainer/value_state.pt", weights_only=False)
+            for d in ("whole", "split")]
+    for n, p in kept[0]["trainable_state_dict"].items():
+        assert torch.allclose(p, kept[1]["trainable_state_dict"][n], atol=2e-4), n
+
+
 def test_a_finished_stage_is_not_repeated(tmp_path, monkeypatch):
     _file(tmp_path)
     first, _ = _run(tmp_path, "out", 2)

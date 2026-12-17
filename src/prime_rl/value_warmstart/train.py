@@ -149,6 +149,24 @@ def lr_scale(
     return warm * (final_scale + (1.0 - final_scale) * shape)
 
 
+# One reading can hold 4,000 tokens to predict, each over the whole vocabulary. It is then split, and
+# the context read again for each group: the loss is a sum, so the gradient stays the same.
+NEXT_OBS_TOKENS_AT_ONCE = 1536
+
+
+def _in_groups(next_obs: list, limit: int) -> list[list]:
+    """The observations in order, in groups of at most `limit` tokens (one that is longer stands alone)."""
+    groups: list[list] = []
+    room = 0
+    for item in next_obs:
+        if not groups or len(item[2]) > room:
+            groups.append([])
+            room = limit
+        groups[-1].append(item)
+        room -= len(item[2])
+    return groups
+
+
 def pretrain_next_observation(config: WarmStartTrainConfig, backbone, tokenizer, dataset: ReadOnceDataset, device) -> None:
     """Stage one of testbed architecture 7: Q+'s adapter alone learns to predict what follows an
     action, over the same readings as the values. Every token counts the same. The result is kept
@@ -180,10 +198,10 @@ def pretrain_next_observation(config: WarmStartTrainConfig, backbone, tokenizer,
             )
             optimizer.param_groups[0]["lr"] = rate
             backbone.zero_grad(set_to_none=True)
-            for reading in (dataset[i] for i in batch):
-                if not reading.next_obs:
-                    continue
-                lengths, actions, obs = zip(*reading.next_obs)
+            for reading, group in (
+                (dataset[i], g) for i in batch for g in _in_groups(dataset[i].next_obs, NEXT_OBS_TOKENS_AT_ONCE)
+            ):
+                lengths, actions, obs = zip(*group)
                 loss, n, right = backbone.next_observation_loss(
                     torch.tensor(reading.token_ids, device=device),
                     [torch.tensor(tokenize_action(tokenizer, a)) for a in actions],
