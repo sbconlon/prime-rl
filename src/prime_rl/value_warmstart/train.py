@@ -40,9 +40,11 @@ import torch
 from transformers import AutoModel, AutoTokenizer
 
 from prime_rl.advantage_trainer._prof import set_request_id
-from prime_rl.advantage_trainer.ckpt import AdvantageCheckpointManager
+from prime_rl.advantage_server.action_advantage import tokenize_action
+from prime_rl.advantage_trainer.ckpt import AdvantageCheckpointManager, load_warm_start
 from prime_rl.configs.trainer import CheckpointConfig
 from prime_rl.advantage_trainer.shared import (
+    MasterWeightAdamW,
     setup_value_optimizer,
     value_regression_backward,
     value_regression_backward_read_once,
@@ -50,7 +52,7 @@ from prime_rl.advantage_trainer.shared import (
 from prime_rl.configs.value_warmstart import WarmStartTrainConfig
 from prime_rl.orchestrator.value_networks import ValueNetworkBackbone
 from prime_rl.utils.config import cli
-from prime_rl.utils.logger import setup_logger
+from prime_rl.utils.logger import get_logger, setup_logger
 from prime_rl.value_warmstart.contrast_eval import (
     build_q_fn,
     contrast_pairs,
@@ -109,6 +111,7 @@ def _load_dataset(config: WarmStartTrainConfig):
             forced_step_only=config.data.forced_step_only,
             extra=[(e.path, e.forced_step_only) for e in config.data.extra],
             only_games=only,
+            next_obs_tokens=config.next_observation_tokens if config.next_observation_passes else 0,
         )
         if only is not None and ds.game_ids != only:
             raise ValueError(f"{len(only - ds.game_ids)} of the {len(only)} games in games_path are not in the data")
@@ -146,6 +149,72 @@ def lr_scale(
     return warm * (final_scale + (1.0 - final_scale) * shape)
 
 
+def pretrain_next_observation(config: WarmStartTrainConfig, backbone, tokenizer, dataset: ReadOnceDataset, device) -> None:
+    """Stage one of testbed architecture 7: Q+'s adapter alone learns to predict what follows an
+    action, over the same readings as the values. Every token counts the same. The result is kept
+    in output_dir/next_observation; when it is there, it is loaded instead."""
+    logger = get_logger()
+    folder = Path(config.output_dir) / "next_observation"
+    keeper = AdvantageCheckpointManager(folder, CheckpointConfig(skip_optimizer=True))
+    if config.resume and (folder / "done").exists():
+        load_warm_start(backbone, keeper.get_ckpt_path(0) / "value_state.pt")
+        logger.info(f"Next observation: already trained, loaded from {folder}")
+        return
+    params = [p for n, p in backbone.named_parameters() if n.endswith((".lora_A.1", ".lora_B.1"))]
+    optimizer = MasterWeightAdamW([{"params": params, "lr": config.next_observation_learning_rate}])
+    passes, size = config.next_observation_passes, config.data.batch_size
+    per_pass = -(-len(dataset) // size)
+    total = passes * per_pass
+    backbone.train()
+    step, curve = 0, []
+    sums = {"loss": 0.0, "tokens": 0, "right": 0, "observations": 0, "norm": 0.0, "steps": 0}
+    for epoch in range(passes):
+        dataset.set_epoch(epoch)
+        tokens_per_batch = sum(len(o) for r in dataset.items for _, _, o in r.next_obs) / per_pass
+        if not tokens_per_batch:
+            raise ValueError("next_observation_passes: no target is followed by an observation")
+        # another order than the values' passes
+        for batch in _even_batches(dataset.strata, size, config.seed + 1000 + epoch):
+            rate = config.next_observation_learning_rate * lr_scale(
+                step, config.warmup_steps, total, config.lr_decay, config.lr_final_scale
+            )
+            optimizer.param_groups[0]["lr"] = rate
+            backbone.zero_grad(set_to_none=True)
+            for reading in (dataset[i] for i in batch):
+                if not reading.next_obs:
+                    continue
+                lengths, actions, obs = zip(*reading.next_obs)
+                loss, n, right = backbone.next_observation_loss(
+                    torch.tensor(reading.token_ids, device=device),
+                    [torch.tensor(tokenize_action(tokenizer, a)) for a in actions],
+                    [torch.tensor(o) for o in obs],
+                    list(lengths),
+                )
+                (loss / tokens_per_batch).backward()
+                for k, x in (("loss", float(loss)), ("tokens", n), ("right", right), ("observations", len(obs))):
+                    sums[k] += x
+            sums["norm"] = max(sums["norm"], optimizer.step(max_grad_norm=config.max_grad_norm)[0])
+            step += 1
+            sums["steps"] += 1
+            if sums["steps"] == (config.ckpt_every_steps or 100) or step == total:
+                curve.append({
+                    "step": step,
+                    "loss_per_token": sums["loss"] / max(1, sums["tokens"]),
+                    "all_right": sums["right"] / max(1, sums["observations"]),
+                })
+                logger.info(
+                    f"next observation: step {step}/{total} loss per token={curve[-1]['loss_per_token']:.4f} "
+                    f"observations without an error={curve[-1]['all_right']:.3f} of {sums['observations']} "
+                    f"| max grad norm={sums['norm']:.3g} coherence={optimizer.coherence()[0]:.3f} lr={rate:.2e}"
+                )
+                sums = dict.fromkeys(sums, 0)
+    backbone.zero_grad(set_to_none=True)
+    keeper.save(step=0, backbone=backbone, optimizer=optimizer)
+    _write_json(folder / "curve.json", {"curve": curve})
+    (folder / "done").write_text("ok\n")
+    logger.success(f"Next observation: {step} steps done, weights kept under {folder}")
+
+
 def constant_baselines(dataset) -> dict:
     """What a network that has learned nothing scores: the loss of the best
     constant prediction for each leg, in the trainer's own weighting (mean over
@@ -179,6 +248,8 @@ def train(
     (tests: the tiny CPU backbone); otherwise they are built from config.model.
     Returns the final summary dict (also written to output_dir/summary.json)."""
     logger = setup_logger(config.log.level)
+    if config.next_observation_passes and not config.data.read_once:
+        raise ValueError("next_observation_passes needs data.read_once = true")
 
     if torch.cuda.is_available():
         device = torch.device("cuda")
@@ -288,6 +359,13 @@ def train(
             f"(epoch {global_step // n_batches_per_epoch}, batch {global_step % n_batches_per_epoch}"
             f"/{n_batches_per_epoch}) from {resume_manager.get_ckpt_path(last)}"
         )
+    if config.next_observation_passes and global_step == 0:
+        logger.info(
+            f"Next observation first: {config.next_observation_passes} passes; "
+            f"{rows.n_without_next_obs} targets are followed by none"
+        )
+        pretrain_next_observation(config, backbone, tokenizer, dataset, device)
+        optimizer.sync_from_params()  # the masters follow the weights just trained
     start_epoch, start_batch = divmod(global_step, n_batches_per_epoch)
     backbone.train()
     summary: dict = {

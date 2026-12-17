@@ -26,6 +26,7 @@ from typing import Iterator
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch import Tensor
 
 from typing import TYPE_CHECKING
@@ -357,16 +358,51 @@ class ValueNetworkBackbone(nn.Module):
             [len(action_ids_list)]
         """
         ctx = context_ids.reshape(-1)
-        device = ctx.device
-        c_len = int(ctx.shape[0])
         if not action_ids_list:
-            return torch.empty(0, device=device)
-        lengths = [c_len] * len(action_ids_list) if context_lengths is None else list(context_lengths)
+            return torch.empty(0, device=ctx.device)
+        lengths = [int(ctx.shape[0])] * len(action_ids_list) if context_lengths is None else list(context_lengths)
         if len(lengths) != len(action_ids_list):
             raise ValueError("one context length per action")
+        hidden, ends = self._forward_branches(ctx, action_ids_list, lengths)
+        return self.q_plus_head(hidden[torch.tensor(ends, device=ctx.device)])
+
+    def next_observation_loss(
+        self,
+        context_ids: Tensor,
+        action_ids_list: list[Tensor],
+        observation_ids_list: list[Tensor],
+        context_lengths: list[int],
+    ) -> tuple[Tensor, int, int]:
+        """The Q+ adapter as a language model of what follows an action (testbed architecture 7).
+
+        Each action continues from its own context length, as in forward_q_plus_action_set, and the
+        observation that followed it stands behind it. The loss is the cross-entropy of the
+        observation's tokens under the frozen base's own output weights (its word embeddings).
+        Returns (loss summed over tokens, number of tokens, observations predicted without an error)."""
+        if not self.base_model.config.tie_word_embeddings:
+            raise ValueError("the base's output words are not its embeddings, and AutoModel drops them")
+        ctx = context_ids.reshape(-1)
+        acts, obs = ([x.reshape(-1).to(ctx.device, torch.long) for x in xs] for xs in (action_ids_list, observation_ids_list))
+        if not all(o.numel() for o in obs):
+            raise ValueError("empty observation")
+        hidden, ends = self._forward_branches(ctx, [torch.cat(p) for p in zip(acts, obs, strict=True)], context_lengths)
+        # the token before each observation token predicts it
+        at = torch.cat([torch.arange(e - o.numel(), e, device=ctx.device) for e, o in zip(ends, obs)])
+        logits = hidden[at].float() @ self.base_model.get_input_embeddings().weight.float().T
+        wanted = torch.cat(obs)
+        with torch.no_grad():
+            right = (logits.argmax(-1) == wanted).split([o.numel() for o in obs])
+        return F.cross_entropy(logits, wanted, reduction="sum"), int(wanted.numel()), sum(bool(r.all()) for r in right)
+
+    def _forward_branches(self, ctx: Tensor, branches: list[Tensor], lengths: list[int]) -> tuple[Tensor, list[int]]:
+        """Read ctx once through Q+'s adapter, with branch i continuing from its first lengths[i]
+        tokens and blind to the other branches. Returns the hidden states [tokens, hidden] and the
+        index of each branch's last token."""
+        device = ctx.device
+        c_len = int(ctx.shape[0])
         if min(lengths) < 1 or max(lengths) > c_len:
             raise ValueError(f"context lengths must lie in 1..{c_len}")
-        acts = [a.reshape(-1).to(device=device, dtype=torch.long) for a in action_ids_list]
+        acts = [b.reshape(-1).to(device=device, dtype=torch.long) for b in branches]
         if any(a.numel() == 0 for a in acts):
             raise ValueError("empty action")
         total = c_len + sum(int(a.numel()) for a in acts)
@@ -393,8 +429,7 @@ class ValueNetworkBackbone(nn.Module):
                 position_ids=position_ids.unsqueeze(0),
                 use_cache=False,
             )
-        hidden = output.last_hidden_state[0, torch.tensor(terminals, device=device), :]
-        return self.q_plus_head(hidden)
+        return output.last_hidden_state[0], terminals
 
     def forward_q_plus_action_shared_o(
         self,

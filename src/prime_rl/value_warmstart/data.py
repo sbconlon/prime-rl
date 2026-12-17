@@ -5,7 +5,7 @@ build_warmstart_samples to produce a flat list of AdvantageTrainingSamples
 from __future__ import annotations
 
 import random
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from prime_rl.transport.types import AdvantageTrainingSample
@@ -63,6 +63,10 @@ class BranchedDataset:
     forced_step_only a forced episode gives one target, the forced step, and the
     turns after it none; trunks keep every turn. `sources` has one row per file
     with what it contributed.
+
+    `next_obs[i]` (next_obs_tokens > 0): for each target of sample i, its context length -> the
+    first next_obs_tokens tokens of what followed the action, from the mark that ends the response.
+    A turn whose episode ended there has none (`n_without_next_obs`).
     """
 
     def __init__(
@@ -77,11 +81,15 @@ class BranchedDataset:
         forced_step_only: bool = False,
         extra: list[tuple[Path, bool]] | tuple = (),
         only_games: set[str] | None = None,
+        next_obs_tokens: int = 0,
     ):
         holdout_ids = set(holdout_ids or ())
         self._only_games = None if only_games is None else set(only_games)
         self.game_ids: set[str] = set()
         self._samples: list[AdvantageTrainingSample] = []
+        self._next_obs_tokens = int(next_obs_tokens)
+        self.next_obs: list[dict[int, tuple[int, ...]]] | None = [] if next_obs_tokens else None
+        self.n_without_next_obs = 0
         self.provenance: list[str] = []
         self.source_of: list[int] = []  # which file each sample came from (row of `sources`)
         self.holdout_game_ids: set[str] = set()
@@ -156,11 +164,16 @@ class BranchedDataset:
             prov = "branch" if record.root_forced else "trunk"
             if record.root_forced and record.root_dp is not None:
                 self.n_root_targets += 1
-            for s in samples:
+            for i, s in enumerate(samples):
                 if not s.decision_point_targets:
                     self.n_dropped_empty += 1
                     continue
                 self._samples.append(s)
+                if self.next_obs is not None:
+                    found = next_observations(record.samples, i, self._next_obs_tokens)
+                    wanted = {t.response_start for t in s.decision_point_targets}
+                    self.next_obs.append({len(s.prompt_ids) + n: o for n, o in found.items() if n in wanted})
+                    self.n_without_next_obs += len(wanted) - len(self.next_obs[-1])
                 self.provenance.append(prov)
                 self.source_of.append(len(self.sources))
 
@@ -169,6 +182,25 @@ class BranchedDataset:
 
     def __getitem__(self, idx: int) -> AdvantageTrainingSample:
         return self._samples[idx]
+
+
+def next_observations(samples: list, i: int, n_tokens: int) -> dict[int, tuple[int, ...]]:
+    """What followed each response of samples[i]: response_start -> its first n_tokens tokens,
+    from the response's last token (its end mark) on. When the context window moved after the
+    last response, the next sample's prompt repeats that response and then goes on."""
+    sample, out = samples[i], {}
+    ids = list(sample.completion_ids)
+    for d, later in zip(sample.decision_points, [*sample.decision_points[1:], None]):
+        if later is not None:
+            rest = ids[d.response_end - 1 : later.response_start]
+        else:
+            tail = ids[max(d.response_start, d.response_end - 8) : d.response_end]
+            prompt = list(samples[i + 1].prompt_ids) if i + 1 < len(samples) else []
+            at = next((k for k in range(len(prompt) - len(tail), -1, -1) if prompt[k : k + len(tail)] == tail), None)
+            rest = [] if at is None else prompt[at + len(tail) - 1 :]
+        if len(rest) > 1:
+            out[d.response_start] = tuple(rest[:n_tokens])
+    return out
 
 
 @dataclass
@@ -186,6 +218,8 @@ class Reading:
     weight: float
     provenance: str
     stratum: tuple[int, int]
+    # (context length, action, the observation that followed), each once; only when the dataset has them
+    next_obs: list[tuple[int, str, tuple[int, ...]]] = field(default_factory=list)
 
 
 FORCED, TRUNK, LATER = 0, 1, 2
@@ -215,7 +249,8 @@ class ReadOnceDataset:
         fixed: list[Reading] = []
         later: list[list[Reading]] = [[] for _ in thin]
         by_context: dict[tuple[int, tuple[int, ...]], Reading] = {}
-        for sample, prov, src in zip(rows._samples, rows.provenance, rows.source_of):
+        every_next = [{}] * len(rows) if rows.next_obs is None else rows.next_obs
+        for sample, prov, src, after in zip(rows._samples, rows.provenance, rows.source_of, every_next):
             n_prompt = len(sample.prompt_ids)
             ids = list(sample.prompt_ids) + list(sample.completion_ids)
             share = 1.0 / len(sample.decision_point_targets)
@@ -230,6 +265,7 @@ class ReadOnceDataset:
                 )
                 for d in sample.decision_point_targets
             ]
+            follows = [(t[0], t[1], after[t[0]]) for t in targets if t[0] in after]
             if prov == "branch" and targets[0][3] == 0.0:
                 root, targets = targets[0], targets[1:]
                 key = (src, tuple(ids[: root[0]]))
@@ -238,10 +274,14 @@ class ReadOnceDataset:
                     fixed.append(by_context[key])
                 by_context[key].targets.append(root)
                 by_context[key].weight += share
+                for f in follows:
+                    if f[0] == root[0] and f not in by_context[key].next_obs:
+                        by_context[key].next_obs.append(f)
+                follows = [f for f in follows if f[0] != root[0]]
             if targets:
                 kind = TRUNK if prov == "trunk" else LATER
                 end = max(t[0] for t in targets)
-                item = Reading(ids[:end], targets, share * len(targets), prov, (kind, src))
+                item = Reading(ids[:end], targets, share * len(targets), prov, (kind, src), follows)
                 (later[src] if kind == LATER else fixed).append(item)
         self._fixed = fixed
         self._parts: list[list[list[Reading]]] = []

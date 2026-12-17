@@ -322,6 +322,25 @@ class WarmStartTrainConfig(BaseConfig):
             ),
         ),
     ] = None
+    next_observation_passes: Annotated[
+        int,
+        Field(
+            ge=0,
+            description=(
+                "Before the values, train Q+'s adapter for this many passes to predict the observation "
+                "that follows each action (testbed architecture 7). V is not touched. 0 = off. Needs "
+                "data.read_once. A run cut inside this stage starts it again."
+            ),
+        ),
+    ] = 0
+    next_observation_tokens: Annotated[
+        int,
+        Field(ge=2, description="Predict at most this many tokens of each next observation."),
+    ] = 96
+    next_observation_learning_rate: Annotated[
+        float,
+        Field(gt=0.0, description="Learning rate of the next-observation stage (same warmup and decay)."),
+    ] = 1e-4
     milestone_every_steps: Annotated[
         int,
         Field(
