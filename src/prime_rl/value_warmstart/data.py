@@ -5,7 +5,7 @@ build_warmstart_samples to produce a flat list of AdvantageTrainingSamples
 from __future__ import annotations
 
 import random
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from prime_rl.transport.types import AdvantageTrainingSample
@@ -63,6 +63,9 @@ class BranchedDataset:
     forced_step_only a forced episode gives one target, the forced step, and the
     turns after it none; trunks keep every turn. `sources` has one row per file
     with what it contributed.
+
+    `options[i]` (with_options): for each target of sample i, its context length -> all
+    actions that were available there.
     """
 
     def __init__(
@@ -77,11 +80,14 @@ class BranchedDataset:
         forced_step_only: bool = False,
         extra: list[tuple[Path, bool]] | tuple = (),
         only_games: set[str] | None = None,
+        with_options: bool = False,
     ):
         holdout_ids = set(holdout_ids or ())
         self._only_games = None if only_games is None else set(only_games)
         self.game_ids: set[str] = set()
         self._samples: list[AdvantageTrainingSample] = []
+        self.options: list[dict[int, tuple[str, ...]]] | None = [] if with_options else None
+        self._seen_lists: dict[tuple[str, ...], tuple[str, ...]] = {}  # each list is kept once
         self.provenance: list[str] = []
         self.source_of: list[int] = []  # which file each sample came from (row of `sources`)
         self.holdout_game_ids: set[str] = set()
@@ -156,11 +162,19 @@ class BranchedDataset:
             prov = "branch" if record.root_forced else "trunk"
             if record.root_forced and record.root_dp is not None:
                 self.n_root_targets += 1
-            for s in samples:
+            for before, s in zip(record.samples, samples):
                 if not s.decision_point_targets:
                     self.n_dropped_empty += 1
                     continue
                 self._samples.append(s)
+                if self.options is not None:
+                    wanted = {t.response_start for t in s.decision_point_targets}
+                    lists = {
+                        len(s.prompt_ids) + d.response_start: tuple(dict.fromkeys(d.admissible_actions))
+                        for d in before.decision_points
+                        if d.response_start in wanted
+                    }
+                    self.options.append({n: self._seen_lists.setdefault(a, a) for n, a in lists.items()})
                 self.provenance.append(prov)
                 self.source_of.append(len(self.sources))
 
@@ -186,6 +200,8 @@ class Reading:
     weight: float
     provenance: str
     stratum: tuple[int, int]
+    # context length -> all available actions there; filled only when the dataset has them
+    options: dict[int, tuple[str, ...]] = field(default_factory=dict)
 
 
 FORCED, TRUNK, LATER = 0, 1, 2
@@ -215,7 +231,8 @@ class ReadOnceDataset:
         fixed: list[Reading] = []
         later: list[list[Reading]] = [[] for _ in thin]
         by_context: dict[tuple[int, tuple[int, ...]], Reading] = {}
-        for sample, prov, src in zip(rows._samples, rows.provenance, rows.source_of):
+        every_options = [{}] * len(rows) if rows.options is None else rows.options
+        for sample, prov, src, options in zip(rows._samples, rows.provenance, rows.source_of, every_options):
             n_prompt = len(sample.prompt_ids)
             ids = list(sample.prompt_ids) + list(sample.completion_ids)
             share = 1.0 / len(sample.decision_point_targets)
@@ -238,10 +255,18 @@ class ReadOnceDataset:
                     fixed.append(by_context[key])
                 by_context[key].targets.append(root)
                 by_context[key].weight += share
+                if options:
+                    # episodes from one state list the same actions; one that was added stays
+                    known = by_context[key].options.get(root[0], ())
+                    by_context[key].options[root[0]] = tuple(dict.fromkeys([*known, *options[root[0]]]))
             if targets:
                 kind = TRUNK if prov == "trunk" else LATER
                 end = max(t[0] for t in targets)
-                item = Reading(ids[:end], targets, share * len(targets), prov, (kind, src))
+                turns = {t[0] for t in targets}
+                item = Reading(
+                    ids[:end], targets, share * len(targets), prov, (kind, src),
+                    {n: a for n, a in options.items() if n in turns},
+                )
                 (later[src] if kind == LATER else fixed).append(item)
         self._fixed = fixed
         self._parts: list[list[list[Reading]]] = []

@@ -335,6 +335,8 @@ def build_q_fn(backbone: ValueNetworkBackbone, tokenizer, device) -> Callable[[l
 
 def contrast_eval(config: ContrastEvalConfig) -> dict:
     logger = setup_logger(config.log.level)
+    if config.model.action_set_head_dim:
+        raise NotImplementedError("contrast_eval builds no action-set head; score it with push_eval")
     from transformers import AutoModel, AutoTokenizer
 
     if torch.cuda.is_available():

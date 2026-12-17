@@ -87,8 +87,15 @@ def value_regression_backward_read_once(
         del v_all, v, l_v
     if any(w != 0.0 for w in q_w):
         with prof("advtrainer.read_once.q", sync_cuda=True, D=len(actions)):
-            acts = [torch.tensor(tokenize_action(tokenizer, a), dtype=torch.long) for a in actions]
-            q = backbone.forward_q_plus_action_set(ids, acts, list(lengths))
+            wanted = list(zip(lengths, actions))
+            if backbone.action_set_head is not None:
+                # score every available action of each turn; the loss reads those with a target
+                wanted = [(n, a) for n in sorted(set(lengths)) for a in reading.options[n]]
+            tokens = {a: torch.tensor(tokenize_action(tokenizer, a), dtype=torch.long) for _, a in wanted}
+            q = backbone.forward_q_plus_action_set(ids, [tokens[a] for _, a in wanted], [n for n, _ in wanted])
+            if backbone.action_set_head is not None:
+                row = {key: i for i, key in enumerate(wanted)}
+                q = q[[row[key] for key in zip(lengths, actions)]]
             l_q = (torch.tensor(q_w, device=device) * (q - torch.tensor(q_t, device=device)) ** 2).sum()
             (l_q * scale).backward()
         l_q_contrib = float(l_q.detach().item()) * scale
@@ -216,6 +223,7 @@ def setup_value_optimizer(
     q_plus_lr: float,
     fp32_master: bool = False,
     head_lr: float | None = None,
+    action_set_head_lr: float | None = None,
 ) -> "optim.Optimizer | MasterWeightAdamW":
     """Per-slot AdamW: V (lora_*.0 + v_head) @ v_lr, Q+ (lora_*.1 + q_plus_head)
     @ q_plus_lr, V_target (lora_*.2 + v_target_head) @ lr=0. V_target is never
@@ -232,6 +240,9 @@ def setup_value_optimizer(
     98 % (V) / 66 % (Q+) of the slot's gradient energy, so slot-level clipping
     scaled the LoRA's gradient by a factor that changed 40-100x between steps and
     froze it. Separate groups give the heads their own rate and their own clip.
+
+    action_set_head_lr: needed when the backbone has a action-set head (architecture 5), which
+    then is the last group, with its own rate and clip.
     """
     logger = get_logger()
     v_params: list = []
@@ -240,8 +251,12 @@ def setup_value_optimizer(
     other_trainable: list[tuple[str, "torch.nn.Parameter"]] = []
     v_head_params: list = []
     q_head_params: list = []
+    action_set_head_params: list = []
     for name, p_ in backbone.named_parameters():
         if not p_.requires_grad:
+            continue
+        if name.startswith("action_set_head."):
+            action_set_head_params.append(p_)
             continue
         if head_lr is not None and "v_head" in name and "v_target_head" not in name:
             v_head_params.append(p_)
@@ -291,6 +306,12 @@ def setup_value_optimizer(
         groups.append({"params": v_head_params, "lr": head_lr})
         groups.append({"params": q_head_params, "lr": head_lr})
         logger.info(f"Value heads in their own optimizer groups at lr={head_lr:.2e}")
+    if bool(action_set_head_params) != (action_set_head_lr is not None):
+        raise ValueError("an action-set head needs action_set_head_lr, and action_set_head_lr a action-set head")
+    if action_set_head_params:
+        groups.append({"params": action_set_head_params, "lr": action_set_head_lr})
+        n_head = sum(p_.numel() for p_ in action_set_head_params)
+        logger.info(f"Action-set head: {n_head:,} parameters in their own optimizer group at lr={action_set_head_lr:.2e}")
     if fp32_master:
         return MasterWeightAdamW(groups)
     return optim.AdamW(groups)

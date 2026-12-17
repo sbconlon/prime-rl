@@ -693,7 +693,7 @@ def build_value_fn(
     def value_fn(o_ids: list[int], admissible: list[str]) -> tuple[float, list[float]]:
         o = torch.tensor([list(o_ids)], dtype=torch.long, device=device)
         v = float(backbone.forward_v(o)[0].float().item())
-        if device.type == "cuda":
+        if device.type == "cuda" or backbone.action_set_head is not None:
             acts = [torch.tensor(tokenize_action(tokenizer, a), dtype=torch.long, device=device) for a in admissible]
             q = [float(x) for x in backbone.forward_q_plus_action_shared_o(o, acts).float()]
         else:
@@ -893,9 +893,12 @@ def push_eval(config: PushEvalConfig) -> dict:
             device, dtype = torch.device("cpu"), torch.float32
         logger.info(f"Loading value backbone from {config.model.base_model_name} ({device}, {dtype})")
         base = AutoModel.from_pretrained(config.model.base_model_name, dtype=dtype)
-        backbone = ValueNetworkBackbone(base, lora_config=config.model.lora, polyak_tau=config.model.polyak_tau).to(
-            device=device, dtype=dtype
-        )
+        backbone = ValueNetworkBackbone(
+            base,
+            lora_config=config.model.lora,
+            polyak_tau=config.model.polyak_tau,
+            action_set_head_dim=config.model.action_set_head_dim,
+        ).to(device=device, dtype=dtype)
         load_warm_start(backbone, config.value_state)
         tokenizer = AutoTokenizer.from_pretrained(config.model.base_model_name)
         logger.info(f"Scoring {len(states)} gold states (policy probabilities from {nodes_dir})")
