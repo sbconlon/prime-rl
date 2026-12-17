@@ -893,9 +893,12 @@ def push_eval(config: PushEvalConfig) -> dict:
             device, dtype = torch.device("cpu"), torch.float32
         logger.info(f"Loading value backbone from {config.model.base_model_name} ({device}, {dtype})")
         base = AutoModel.from_pretrained(config.model.base_model_name, dtype=dtype)
-        backbone = ValueNetworkBackbone(base, lora_config=config.model.lora, polyak_tau=config.model.polyak_tau).to(
-            device=device, dtype=dtype
-        )
+        backbone = ValueNetworkBackbone(
+            base,
+            lora_config=config.model.lora,
+            polyak_tau=config.model.polyak_tau,
+            context_head_dim=config.model.context_head_dim,
+        ).to(device=device, dtype=dtype)
         load_warm_start(backbone, config.value_state)
         tokenizer = AutoTokenizer.from_pretrained(config.model.base_model_name)
         logger.info(f"Scoring {len(states)} gold states (policy probabilities from {nodes_dir})")

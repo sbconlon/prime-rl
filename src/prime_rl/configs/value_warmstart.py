@@ -322,6 +322,16 @@ class WarmStartTrainConfig(BaseConfig):
             ),
         ),
     ] = None
+    context_head_learning_rate: Annotated[
+        float | None,
+        Field(
+            gt=0.0,
+            description=(
+                "Learning rate of Q+'s context head, which gets its own optimizer group and gradient "
+                "clip. Needed when model.context_head_dim > 0, refused otherwise."
+            ),
+        ),
+    ] = None
     milestone_every_steps: Annotated[
         int,
         Field(

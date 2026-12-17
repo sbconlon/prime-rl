@@ -242,6 +242,8 @@ def load_warm_start(backbone: nn.Module, path: str | Path) -> None:
         for name, t in payload["trainable_state_dict"].items()
     }
     result = backbone.load_state_dict(state_dict, strict=False)
+    if any(k.startswith("context_head.") for k in [*result.missing_keys, *result.unexpected_keys]):
+        raise ValueError(f"{path} and the model config disagree about the context head (model.context_head_dim)")
     if len(result.unexpected_keys) > 0:
         logger.warning(
             f"load_warm_start: {len(result.unexpected_keys)} unexpected keys "

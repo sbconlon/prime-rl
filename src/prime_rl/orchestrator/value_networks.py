@@ -26,6 +26,7 @@ from typing import Iterator
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch import Tensor
 
 from typing import TYPE_CHECKING
@@ -67,6 +68,53 @@ class ValueNetworkConfig:
     base_model_name: str
     lora: LoRAConfig
     polyak_tau: float = 0.005
+    # Width of Q+'s context head (testbed architecture 4), 0 = none. With it, Q+ is the
+    # linear read of the action's last token plus what that token finds when it attends to
+    # every token it may see. V is unchanged. Warm start and push_eval only.
+    context_head_dim: int = 0
+
+
+class ContextHead(nn.Module):
+    """One attention read over the final hidden states, with the action's last token as the
+    query, then one hidden layer to a scalar that is added to Q+'s linear head.
+
+    The last layer starts at zero: before training Q+ is exactly today's. Inputs are scaled
+    to unit RMS, and everything is computed in float32 (values in bfloat16 near 1 are 0.004
+    apart)."""
+
+    N_HEADS = 4
+
+    def __init__(self, hidden_dim: int, dim: int):
+        super().__init__()
+        if dim % self.N_HEADS:
+            raise ValueError(f"context_head_dim must be a multiple of {self.N_HEADS}, got {dim}")
+        self.query = nn.Linear(hidden_dim, dim, bias=False)
+        self.key = nn.Linear(hidden_dim, dim, bias=False)
+        self.value = nn.Linear(hidden_dim, dim, bias=False)
+        self.mix = nn.Linear(2 * dim, dim)
+        self.out = nn.Linear(dim, 1, bias=False)
+        for layer in (self.query, self.key, self.value, self.mix):
+            nn.init.normal_(layer.weight, std=layer.in_features**-0.5)
+        nn.init.zeros_(self.mix.bias)
+        nn.init.zeros_(self.out.weight)
+
+    def forward(self, ends: Tensor, states: Tensor, keep: Tensor | None = None) -> Tensor:
+        """ends [A, hidden] one per action, states [S, hidden], keep [A, S] = which states
+        each action may read (None = all). Returns [A]."""
+
+        def lin(layer: nn.Linear, x: Tensor) -> Tensor:
+            return F.linear(x, layer.weight.float(), None if layer.bias is None else layer.bias.float())
+
+        def split(x: Tensor) -> Tensor:
+            return x.view(x.shape[0], self.N_HEADS, -1).transpose(0, 1)
+
+        ends, states = (x.float() / x.float().pow(2).mean(-1, keepdim=True).add(1e-6).sqrt() for x in (ends, states))
+        q = lin(self.query, ends)
+        read = F.scaled_dot_product_attention(
+            split(q), split(lin(self.key, states)), split(lin(self.value, states)), attn_mask=keep
+        )
+        read = read.transpose(0, 1).reshape(q.shape)
+        return lin(self.out, F.gelu(lin(self.mix, torch.cat([read, q], dim=-1)))).squeeze(-1)
 
 
 class ValueHead(nn.Module):
@@ -147,8 +195,10 @@ class ValueNetworkBackbone(nn.Module):
         base_model: nn.Module,
         lora_config: LoRAConfig,
         polyak_tau: float = 0.005,
+        context_head_dim: int = 0,
     ):
         super().__init__()
+        self.context_head_dim = context_head_dim
 
         # MultiLoRALinear's __init__ reads from the global LoRA state, so it
         # must be initialized with the right shape (N_ADAPTERS=3) before we
@@ -199,6 +249,8 @@ class ValueNetworkBackbone(nn.Module):
         self.v_head = ValueHead(hidden_size)
         self.q_plus_head = ValueHead(hidden_size)
         self.v_target_head = ValueHead(hidden_size)
+        # Last, so that a seed gives the adapters the same start with and without it.
+        self.context_head = ContextHead(hidden_size, context_head_dim) if context_head_dim else None
 
     @staticmethod
     def _infer_hidden_size(base_model: nn.Module) -> int:
@@ -220,7 +272,14 @@ class ValueNetworkBackbone(nn.Module):
             base_model=base_model,
             lora_config=config.lora,
             polyak_tau=config.polyak_tau,
+            context_head_dim=config.context_head_dim,
         )
+
+    def _read_q_plus(self, ends: Tensor, states: Tensor, keep: Tensor | None = None) -> Tensor:
+        """Q+ from the hidden state at each action's end [A, hidden] and the hidden states
+        it may look back at [S, hidden] (keep [A, S], None = all of them)."""
+        q = self.q_plus_head(ends)
+        return q if self.context_head is None else q + self.context_head(ends, states, keep)
 
     # -------------------------------------------------------------------
     # Forward methods (naive: one full forward per call, read at one position)
@@ -324,6 +383,11 @@ class ValueNetworkBackbone(nn.Module):
         with _adapter_routing(Q_PLUS_SLOT, batch * seq):
             output = self.base_model(full_ids)
         hidden = output.last_hidden_state  # [batch, seq, hidden]
+        if self.context_head is not None:
+            ends = [seq] * batch
+            if action_lengths is not None:
+                ends = (observation_ids.shape[-1] + action_lengths.long()).tolist()
+            return torch.cat([self._read_q_plus(row[n - 1 : n], row[:n]) for row, n in zip(hidden, ends)])
         if action_lengths is None:
             terminal = hidden[:, -1, :]
         else:
@@ -393,8 +457,8 @@ class ValueNetworkBackbone(nn.Module):
                 position_ids=position_ids.unsqueeze(0),
                 use_cache=False,
             )
-        hidden = output.last_hidden_state[0, torch.tensor(terminals, device=device), :]
-        return self.q_plus_head(hidden)
+        hidden, ends = output.last_hidden_state[0], torch.tensor(terminals, device=device)
+        return self._read_q_plus(hidden[ends], hidden, keep[ends])
 
     def forward_q_plus_action_shared_o(
         self,
@@ -436,7 +500,7 @@ class ValueNetworkBackbone(nn.Module):
         # Prefill o once under the Q+ adapter, capturing the standard-causal KV cache.
         o_cache = DynamicCache()
         with _adapter_routing(Q_PLUS_SLOT, o_len):
-            self.base_model(observation_ids, past_key_values=o_cache, use_cache=True)
+            o_hidden = self.base_model(observation_ids, past_key_values=o_cache, use_cache=True).last_hidden_state[0]
         # Snapshot the per-layer o keys/values (shared, read-only across actions:
         # DynamicCache.update concatenates into fresh tensors, never mutating these).
         o_layers = [(layer.keys, layer.values) for layer in o_cache.layers]
@@ -459,7 +523,8 @@ class ValueNetworkBackbone(nn.Module):
                     position_ids=pos,
                     cache_position=pos[0],
                 )
-            results.append(self.q_plus_head(out.last_hidden_state[:, -1, :])[0])
+            a_hidden = out.last_hidden_state[0]
+            results.append(self._read_q_plus(a_hidden[-1:], torch.cat([o_hidden, a_hidden]))[0])
         return torch.stack(results)
 
     def forward_q_plus_action_batched(
@@ -492,6 +557,8 @@ class ValueNetworkBackbone(nn.Module):
             forward_q_plus_action_batched_kernel,
         )
 
+        if self.context_head is not None:
+            raise NotImplementedError("the batched kernel does not return what the context head reads")
         if observation_ids.dim() == 1:
             observation_ids = observation_ids.unsqueeze(0)
         device = observation_ids.device
@@ -831,6 +898,7 @@ class ValueNetworkBackbone(nn.Module):
                 name.startswith("v_head.")
                 or name.startswith("q_plus_head.")
                 or name.startswith("v_target_head.")
+                or name.startswith("context_head.")
             )
             if is_lora or is_head:
                 assert p.requires_grad, (

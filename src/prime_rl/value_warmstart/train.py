@@ -196,10 +196,15 @@ def train(
         )
         base = AutoModel.from_pretrained(config.model.base_model_name, dtype=dtype)
         backbone = ValueNetworkBackbone(
-            base, lora_config=config.model.lora, polyak_tau=config.model.polyak_tau
+            base,
+            lora_config=config.model.lora,
+            polyak_tau=config.model.polyak_tau,
+            context_head_dim=config.model.context_head_dim,
         ).to(device=device, dtype=dtype)
     else:
         device = next(backbone.parameters()).device
+    if backbone.context_head_dim != config.model.context_head_dim:
+        raise ValueError("the injected backbone and the config disagree about model.context_head_dim")
     if tokenizer is None:
         tokenizer = AutoTokenizer.from_pretrained(config.model.base_model_name)
     # float32 master weights + float32 AdamW state: with bfloat16 parameters the
@@ -211,6 +216,7 @@ def train(
         config.q_plus_learning_rate,
         fp32_master=True,
         head_lr=config.head_learning_rate,
+        context_head_lr=config.context_head_learning_rate,
     )
 
     dataset, provenance, holdout_ids = _load_dataset(config)
@@ -336,6 +342,8 @@ def train(
     has_head_groups = config.head_learning_rate is not None
     if has_head_groups:
         base_lrs += [config.head_learning_rate, config.head_learning_rate]
+    if config.context_head_learning_rate is not None:
+        base_lrs.append(config.context_head_learning_rate)
     if len(base_lrs) != len(optimizer.param_groups):
         raise ValueError(
             f"optimizer has {len(optimizer.param_groups)} groups, the config implies {len(base_lrs)}"
@@ -352,7 +360,8 @@ def train(
     def _zero_window() -> dict:
         return {
             "max_l_v": 0.0, "max_l_q": 0.0, "sum_l_v": 0.0, "sum_l_q": 0.0, "n": 0,
-            "max_gn_v": 0.0, "max_gn_q": 0.0, "max_gn_hv": 0.0, "max_gn_hq": 0.0, "clipped": 0,
+            "max_gn_v": 0.0, "max_gn_q": 0.0, "max_gn_hv": 0.0, "max_gn_hq": 0.0, "max_gn_ch": 0.0,
+            "clipped": 0,
         }
 
     window = _zero_window()
@@ -499,6 +508,9 @@ def train(
                 window["max_gn_hv"] = max(window["max_gn_hv"], norms[3])
                 window["max_gn_hq"] = max(window["max_gn_hq"], norms[4])
                 window["clipped"] += int(norms[3] > clip) + int(norms[4] > clip)
+            if config.context_head_learning_rate is not None:
+                window["max_gn_ch"] = max(window["max_gn_ch"], norms[-1])
+                window["clipped"] += int(norms[-1] > clip)
             epoch_l_v += b_l_v
             epoch_l_q += b_l_q
             n_batches += 1
@@ -520,6 +532,10 @@ def train(
                     heads_lr = f" head={optimizer.param_groups[3]['lr']:.2e}"
                     if len(coh) > 4:
                         heads_coh = f" head V={coh[3]:.3f} head Q+={coh[4]:.3f}"
+                if config.context_head_learning_rate is not None:
+                    heads_gn += f" context head={window['max_gn_ch']:.3g}"
+                    heads_lr += f" context head={optimizer.param_groups[-1]['lr']:.2e}"
+                    heads_coh += f" context head={coh[-1]:.3f}" if coh else ""
                 coh_txt = f" | coherence V={coh[0]:.3f} Q+={coh[1]:.3f}{heads_coh}" if len(coh) > 1 else ""
                 logger.info(
                     f"checkpoint: epoch {epoch} batch {b + 1}/{n_batches_per_epoch} "
