@@ -189,6 +189,10 @@ def train(
 
     # The adapters start from random numbers: without this, two runs with one seed differ.
     torch.manual_seed(config.seed)
+    if tokenizer is None:
+        tokenizer = AutoTokenizer.from_pretrained(config.model.base_model_name)
+    if config.model.question and not config.data.read_once:
+        raise ValueError("model.question needs data.read_once = true")
     if backbone is None:
         logger.info(
             f"Loading value backbone from {config.model.base_model_name} "
@@ -196,12 +200,16 @@ def train(
         )
         base = AutoModel.from_pretrained(config.model.base_model_name, dtype=dtype)
         backbone = ValueNetworkBackbone(
-            base, lora_config=config.model.lora, polyak_tau=config.model.polyak_tau
+            base,
+            lora_config=config.model.lora,
+            polyak_tau=config.model.polyak_tau,
+            question=config.model.question,
+            tokenizer=tokenizer,
         ).to(device=device, dtype=dtype)
     else:
         device = next(backbone.parameters()).device
-    if tokenizer is None:
-        tokenizer = AutoTokenizer.from_pretrained(config.model.base_model_name)
+    if backbone.question != config.model.question:
+        raise ValueError("the injected backbone and the config disagree about model.question")
     # float32 master weights + float32 AdamW state: with bfloat16 parameters the
     # second-moment decay rounds away and spikes lower the learning rate for good.
     # head_learning_rate set: the two value heads get their own groups (3 and 4).

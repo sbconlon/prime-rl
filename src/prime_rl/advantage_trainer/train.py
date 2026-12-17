@@ -745,6 +745,8 @@ def train(config: AdvantageTrainerConfig) -> None:
         json_logging=config.log.json_logging,
     )
     logger.info(f"Starting Advantage Trainer (algorithm={config.algorithm})")
+    if config.model.question:
+        raise NotImplementedError("model.question is not wired into the online Advantage Trainer yet")
     logger.info(f"Loading value backbone from {config.model.base_model_name}")
 
     # Match the AdvSrv's CUDA + BF16 placement (server.py). FP32 on a

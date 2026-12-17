@@ -79,12 +79,11 @@ def value_regression_backward_read_once(
     l_v_contrib = l_q_contrib = 0.0
     if any(w != 0.0 for w in v_w):
         with prof("advtrainer.read_once.v", sync_cuda=True):
-            v_all, _ = backbone.forward_v_all_positions(ids[None])
-            v = v_all[0, torch.tensor(lengths, device=device) - 1]
+            v = backbone.forward_v_at(ids, list(lengths))
             l_v = (torch.tensor(v_w, device=device) * (v - torch.tensor(v_t, device=device)) ** 2).sum()
             (l_v * scale).backward()
         l_v_contrib = float(l_v.detach().item()) * scale
-        del v_all, v, l_v
+        del v, l_v
     if any(w != 0.0 for w in q_w):
         with prof("advtrainer.read_once.q", sync_cuda=True, D=len(actions)):
             acts = [torch.tensor(tokenize_action(tokenizer, a), dtype=torch.long) for a in actions]

@@ -67,6 +67,35 @@ class ValueNetworkConfig:
     base_model_name: str
     lora: LoRAConfig
     polyak_tau: float = 0.005
+    # A yes / no question (testbed architecture 6), "" = none. With it V and Q+ have no linear
+    # head: the question is appended to the context (V) or to the action (Q+), and the value is
+    # the probability of "yes" against "no" in the model's own vocabulary. Warm start and
+    # push_eval only.
+    question: str = ""
+
+
+class AnswerHead(nn.Module):
+    """P(yes) / (P(yes) + P(no)) for the next word, read with the frozen base's own output
+    weights (its word embeddings). It has no parameters. Computed in float32."""
+
+    YES = (" Yes", " yes")
+    NO = (" No", " no")
+
+    def __init__(self, base_model: nn.Module, tokenizer):
+        super().__init__()
+        if not base_model.config.tie_word_embeddings:
+            raise ValueError("question: the base's output words are not its embeddings, and AutoModel drops them")
+        ids = [tokenizer.encode(word, add_special_tokens=False) for word in self.YES + self.NO]
+        if any(len(i) != 1 for i in ids):
+            raise ValueError(f"question: {self.YES + self.NO} must be one token each, got {ids}")
+        self._ids = [i[0] for i in ids]
+        # in a tuple: the embeddings stay the base's and are not registered here again
+        self._words = (base_model.get_input_embeddings(),)
+
+    def forward(self, hidden: Tensor) -> Tensor:
+        logits = hidden.float() @ self._words[0].weight[self._ids].float().T
+        n = len(self.YES)
+        return torch.sigmoid(logits[..., :n].logsumexp(-1) - logits[..., n:].logsumexp(-1))
 
 
 class ValueHead(nn.Module):
@@ -147,8 +176,13 @@ class ValueNetworkBackbone(nn.Module):
         base_model: nn.Module,
         lora_config: LoRAConfig,
         polyak_tau: float = 0.005,
+        question: str = "",
+        tokenizer=None,
     ):
         super().__init__()
+        self.question = question
+        if question and tokenizer is None:
+            raise ValueError("a question needs the tokenizer")
 
         # MultiLoRALinear's __init__ reads from the global LoRA state, so it
         # must be initialized with the right shape (N_ADAPTERS=3) before we
@@ -196,9 +230,13 @@ class ValueNetworkBackbone(nn.Module):
         # token position for each forward (last position for V/V_target,
         # appended-action position for Q+).
         hidden_size = self._infer_hidden_size(base_model)
-        self.v_head = ValueHead(hidden_size)
-        self.q_plus_head = ValueHead(hidden_size)
-        self.v_target_head = ValueHead(hidden_size)
+        if question:
+            self.v_head = self.q_plus_head = self.v_target_head = AnswerHead(base_model, tokenizer)
+            self._question_ids = torch.tensor(tokenizer.encode(question, add_special_tokens=False), dtype=torch.long)
+        else:
+            self.v_head = ValueHead(hidden_size)
+            self.q_plus_head = ValueHead(hidden_size)
+            self.v_target_head = ValueHead(hidden_size)
 
     @staticmethod
     def _infer_hidden_size(base_model: nn.Module) -> int:
@@ -213,14 +251,27 @@ class ValueNetworkBackbone(nn.Module):
     @classmethod
     def from_pretrained(cls, config: ValueNetworkConfig) -> "ValueNetworkBackbone":
         """Load the base model by name and wrap with V/Q+/V_target adapters."""
-        from transformers import AutoModel
+        from transformers import AutoModel, AutoTokenizer
 
         base_model = AutoModel.from_pretrained(config.base_model_name)
         return cls(
             base_model=base_model,
             lora_config=config.lora,
             polyak_tau=config.polyak_tau,
+            question=config.question,
+            tokenizer=AutoTokenizer.from_pretrained(config.base_model_name) if config.question else None,
         )
+
+    def _ask(self, ids: Tensor) -> Tensor:
+        """ids [..., seq] with the question behind them (unchanged without a question)."""
+        if not self.question:
+            return ids
+        q = self._question_ids.to(device=ids.device, dtype=ids.dtype)
+        return torch.cat([ids, q.expand(*ids.shape[:-1], -1)], dim=-1)
+
+    def _needs_linear_heads(self) -> None:
+        if self.question:
+            raise NotImplementedError("this path reads a value at every token; with model.question there is none")
 
     # -------------------------------------------------------------------
     # Forward methods (naive: one full forward per call, read at one position)
@@ -251,8 +302,19 @@ class ValueNetworkBackbone(nn.Module):
 
         Returns shape [batch].
         """
-        hidden = self._forward_base(input_ids, V_SLOT)
+        hidden = self._forward_base(self._ask(input_ids), V_SLOT)
         return self.v_head(hidden[:, -1, :])
+
+    def forward_v_at(self, context_ids: Tensor, context_lengths: list[int]) -> Tensor:
+        """V after the first n tokens of one text, for every n in context_lengths, from ONE
+        forward with gradients (the training path). Equals forward_v(context[:n]) each."""
+        ctx = context_ids.reshape(-1)
+        if not self.question:
+            v_all, _ = self.forward_v_all_positions(ctx[None])
+            return v_all[0, torch.tensor(context_lengths, device=ctx.device) - 1]
+        points = sorted(set(context_lengths))
+        hidden = self._forward_branches(V_SLOT, ctx, [self._question_ids] * len(points), points)
+        return self.v_head(hidden)[[points.index(n) for n in context_lengths]]
 
     def forward_q_plus(self, observation_ids: Tensor, action_id: int) -> Tensor:
         """Q+(o_k, a_k): scalar per batch element.
@@ -263,6 +325,7 @@ class ValueNetworkBackbone(nn.Module):
         For batched observations all batch elements share the same action_id.
         Per-batch action_ids would be a thin wrapper on top of this.
         """
+        self._needs_linear_heads()
         batch = observation_ids.shape[0]
         action_tensor = torch.full(
             (batch, 1),
@@ -281,7 +344,7 @@ class ValueNetworkBackbone(nn.Module):
         Identical to forward_v but routed through the V_target adapter slot.
         Returns shape [batch].
         """
-        hidden = self._forward_base(input_ids, V_TARGET_SLOT)
+        hidden = self._forward_base(self._ask(input_ids), V_TARGET_SLOT)
         return self.v_target_head(hidden[:, -1, :])
 
     def forward_q_plus_action(
@@ -316,7 +379,9 @@ class ValueNetworkBackbone(nn.Module):
         Returns:
             [batch] -- Q+(o, a).
         """
-        full_ids = torch.cat([observation_ids, action_ids], dim=-1)
+        if self.question and action_lengths is not None:
+            raise NotImplementedError("the question must follow the action's last token, not its padding")
+        full_ids = self._ask(torch.cat([observation_ids, action_ids], dim=-1))
         batch, seq = full_ids.shape
         # Standard causal: route the Q+ adapter but pass NO attention_mask, so the
         # base model applies its default self-inclusive causal mask. (Do not route
@@ -357,18 +422,25 @@ class ValueNetworkBackbone(nn.Module):
             [len(action_ids_list)]
         """
         ctx = context_ids.reshape(-1)
-        device = ctx.device
-        c_len = int(ctx.shape[0])
         if not action_ids_list:
-            return torch.empty(0, device=device)
-        lengths = [c_len] * len(action_ids_list) if context_lengths is None else list(context_lengths)
+            return torch.empty(0, device=ctx.device)
+        lengths = [int(ctx.shape[0])] * len(action_ids_list) if context_lengths is None else list(context_lengths)
         if len(lengths) != len(action_ids_list):
             raise ValueError("one context length per action")
+        if any(a.numel() == 0 for a in action_ids_list):
+            raise ValueError("empty action")
+        return self.q_plus_head(
+            self._forward_branches(Q_PLUS_SLOT, ctx, [self._ask(a.reshape(-1)) for a in action_ids_list], lengths)
+        )
+
+    def _forward_branches(self, slot: int, ctx: Tensor, branches: list[Tensor], lengths: list[int]) -> Tensor:
+        """Read ctx once, with branch i continuing from its first lengths[i] tokens and blind to
+        the other branches. Returns the hidden state at each branch's end, [len(branches), hidden]."""
+        device = ctx.device
+        c_len = int(ctx.shape[0])
         if min(lengths) < 1 or max(lengths) > c_len:
             raise ValueError(f"context lengths must lie in 1..{c_len}")
-        acts = [a.reshape(-1).to(device=device, dtype=torch.long) for a in action_ids_list]
-        if any(a.numel() == 0 for a in acts):
-            raise ValueError("empty action")
+        acts = [b.to(device=device, dtype=torch.long) for b in branches]
         total = c_len + sum(int(a.numel()) for a in acts)
         keep = torch.zeros(total, total, dtype=torch.bool, device=device)
         keep[:c_len, :c_len] = torch.ones(c_len, c_len, dtype=torch.bool, device=device).tril()
@@ -386,15 +458,14 @@ class ValueNetworkBackbone(nn.Module):
         attn_dtype = next(self.base_model.parameters()).dtype
         mask = torch.zeros(total, total, dtype=attn_dtype, device=device)
         mask.masked_fill_(~keep, torch.finfo(attn_dtype).min)
-        with _adapter_routing(Q_PLUS_SLOT, total):
+        with _adapter_routing(slot, total):
             output = self.base_model(
                 torch.cat([ctx, *acts]).unsqueeze(0),
                 attention_mask=mask[None, None],
                 position_ids=position_ids.unsqueeze(0),
                 use_cache=False,
             )
-        hidden = output.last_hidden_state[0, torch.tensor(terminals, device=device), :]
-        return self.q_plus_head(hidden)
+        return output.last_hidden_state[0, torch.tensor(terminals, device=device), :]
 
     def forward_q_plus_action_shared_o(
         self,
@@ -444,7 +515,7 @@ class ValueNetworkBackbone(nn.Module):
         results: list[Tensor] = []
         for a_ids in action_ids_list:
             a_ids_t = a_ids if a_ids.dim() == 2 else a_ids.unsqueeze(0)
-            a_ids_t = a_ids_t.to(device=device, dtype=torch.long)
+            a_ids_t = self._ask(a_ids_t.to(device=device, dtype=torch.long))
             a_len = a_ids_t.shape[-1]
             # Fresh cache referencing the shared o K/V (no copy).
             cache = DynamicCache()
@@ -492,6 +563,7 @@ class ValueNetworkBackbone(nn.Module):
             forward_q_plus_action_batched_kernel,
         )
 
+        self._needs_linear_heads()
         if observation_ids.dim() == 1:
             observation_ids = observation_ids.unsqueeze(0)
         device = observation_ids.device
@@ -593,6 +665,7 @@ class ValueNetworkBackbone(nn.Module):
             _HAS_FLEX_ATTN,
             forward_q_plus_sampled_all_positions_flex_kernel,
         )
+        self._needs_linear_heads()
         if use_flex_attn is None:
             use_flex_attn = _HAS_FLEX_ATTN and input_ids.device.type == "cuda"
         if use_flex_attn:
@@ -619,6 +692,7 @@ class ValueNetworkBackbone(nn.Module):
         behavior (no mask passed; HF infers standard causal). State-only
         value functions have no analogous "action at position t" to exclude.
         """
+        self._needs_linear_heads()
         batch, seq = input_ids.shape
         extra_kwargs: dict[str, Tensor] = {}
         if slot == Q_PLUS_SLOT:
@@ -690,6 +764,7 @@ class ValueNetworkBackbone(nn.Module):
 
         Returns: q_plus_values [K]
         """
+        self._needs_linear_heads()
         K = candidate_token_ids.numel()
         # The cache might be batch=1 (just-cropped) or already batch=K.
         # Detect and tile if needed.
@@ -750,6 +825,7 @@ class ValueNetworkBackbone(nn.Module):
         from prime_rl.orchestrator.value_networks_q_plus_kernel import (
             forward_q_plus_candidates_batched_kernel,
         )
+        self._needs_linear_heads()
         return forward_q_plus_candidates_batched_kernel(
             self,
             prefix_cache=prefix_cache,
