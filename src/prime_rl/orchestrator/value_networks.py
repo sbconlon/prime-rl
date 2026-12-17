@@ -26,6 +26,7 @@ from typing import Iterator
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch import Tensor
 
 from typing import TYPE_CHECKING
@@ -399,6 +400,36 @@ class ValueNetworkBackbone(nn.Module):
             raise ValueError("forward_v_and_actions needs a backbone with split_adapters = True")
         hidden, ends = self._read_context_and_actions(context_ids, action_ids_list, context_lengths)
         return self.v_head(hidden[: context_ids.reshape(-1).shape[0]]), self.q_plus_head(hidden[ends])
+
+    def next_observation_loss(
+        self,
+        context_ids: Tensor,
+        action_ids_list: list[Tensor],
+        observation_ids_list: list[Tensor],
+        context_lengths: list[int],
+    ) -> tuple[Tensor, int, int]:
+        """The Q+ adapter as a language model of what follows an action (testbed architecture 7).
+
+        Each action continues from its own context length, as in forward_q_plus_action_set, and the
+        observation that followed it stands behind it. The loss is the cross-entropy of the
+        observation's tokens under the frozen base's own output weights (its word embeddings).
+        With split adapters the context goes through V's adapter, as it does for the values, and
+        Q+'s adapter acts on the action and on the observation behind it.
+        Returns (loss summed over tokens, number of tokens, observations predicted without an error)."""
+        if not self.base_model.config.tie_word_embeddings:
+            raise ValueError("the base's output words are not its embeddings, and AutoModel drops them")
+        ctx = context_ids.reshape(-1)
+        acts, obs = ([x.reshape(-1).to(ctx.device, torch.long) for x in xs] for xs in (action_ids_list, observation_ids_list))
+        if not all(o.numel() for o in obs):
+            raise ValueError("empty observation")
+        hidden, ends = self._read_context_and_actions(ctx, [torch.cat(p) for p in zip(acts, obs, strict=True)], context_lengths)
+        # the token before each observation token predicts it
+        at = torch.cat([torch.arange(e - o.numel(), e, device=ctx.device) for e, o in zip(ends.tolist(), obs)])
+        logits = hidden[at].float() @ self.base_model.get_input_embeddings().weight.float().T
+        wanted = torch.cat(obs)
+        with torch.no_grad():
+            right = (logits.argmax(-1) == wanted).split([o.numel() for o in obs])
+        return F.cross_entropy(logits, wanted, reduction="sum"), int(wanted.numel()), sum(bool(r.all()) for r in right)
 
     def _read_context_and_actions(
         self, context_ids: Tensor, action_ids_list: list[Tensor], context_lengths: list[int] | None = None
