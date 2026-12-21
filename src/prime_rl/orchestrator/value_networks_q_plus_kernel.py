@@ -53,6 +53,19 @@ if TYPE_CHECKING:
     from prime_rl.orchestrator.value_networks import ValueNetworkBackbone
 
 
+def _refuse_split(backbone, what: str) -> None:
+    """For a kernel that routes context tokens to the Q+ adapter (the all-positions
+    FlexAttention forward). With split adapters the context belongs to V's adapter, so
+    it would return numbers the networks were never trained for. Stop instead. The
+    other two kernels route action / candidate tokens only and read the context from a
+    cache their caller built; the caller that prefills through Q+ is the one guarded."""
+    if getattr(backbone, "split_adapters", False):
+        raise NotImplementedError(
+            f"{what} reads the context through the Q+ adapter, which split adapters "
+            "(split_adapters = True) do not allow"
+        )
+
+
 # ---------------------------------------------------------------------------
 # RoPE for a Q-only single-token-per-row batch.
 # ---------------------------------------------------------------------------
@@ -442,6 +455,7 @@ def forward_q_plus_sampled_all_positions_flex_kernel(
     from prime_rl.orchestrator.value_networks import Q_PLUS_SLOT, _adapter_routing
     from transformers import DynamicCache
 
+    _refuse_split(backbone, "the all-positions Q+ FlexAttention kernel")
     assert _HAS_FLEX_ATTN, "FlexAttention not available (needs PyTorch >= 2.5)"
     assert input_ids.dim() == 2, f"input_ids must be [B, S], got {tuple(input_ids.shape)}"
     B, S = input_ids.shape

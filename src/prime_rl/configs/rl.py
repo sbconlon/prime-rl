@@ -443,6 +443,30 @@ class RLConfig(BaseConfig):
         return self
 
     @model_validator(mode="after")
+    def _validate_value_adapter_layout(self) -> "RLConfig":
+        """Adapters split by position (split_adapters): the Advantage Server and the
+        Advantage Trainer must both have it or both not. The weights have the same
+        names and shapes either way, so a run where they disagree would not fail by
+        itself; it would score with one reading and train another. Action-level
+        ARM only."""
+        server_split = self.advantage_server.split_adapters if self.advantage_server is not None else None
+        trainer_split = (
+            self.advantage_trainer.model.split_adapters if self.advantage_trainer is not None else None
+        )
+        if server_split is not None and trainer_split is not None and bool(server_split) != bool(trainer_split):
+            raise ValueError(
+                f"advantage_server.split_adapters ({server_split}) and "
+                f"advantage_trainer.model.split_adapters ({trainer_split}) must be equal."
+            )
+        if server_split or trainer_split:
+            algorithm = getattr(getattr(self, "orchestrator", None), "algorithm", "grpo")
+            if algorithm != "arm":
+                raise ValueError(
+                    f"split_adapters is wired for orchestrator.algorithm='arm' only (got '{algorithm}')."
+                )
+        return self
+
+    @model_validator(mode="after")
     def validate_enough_devices_for_nccl(self):
         if self.deployment.type == "single_node":
             if self.trainer.weight_broadcast.type == "nccl":

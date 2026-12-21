@@ -104,6 +104,11 @@ def compute_advantages_and_targets_arm(
     K-candidate evaluation against a cloned-cropped-tiled Q+ cache. The
     Phase 3 advantage function consumes the resulting tensors.
     """
+    if getattr(backbone, "split_adapters", False):
+        raise NotImplementedError(
+            "token-level ARM reads the context through the Q+ adapter; split adapters are "
+            "wired for the action-level path only"
+        )
     n_samples = len(samples)
     total_completion = sum(len(s.completion_ids) for s in samples)
     total_active = sum(sum(s.completion_mask) for s in samples)
@@ -152,16 +157,31 @@ def compute_advantages_and_targets_arm(
 # ---------------------------------------------------------------------------
 
 
-def _resolve_q_plus_mode(mode: str | None, device: torch.device) -> str:
+def _resolve_q_plus_mode(mode: str | None, device: torch.device, split_adapters: bool = False) -> str:
     """Resolve the AdvServer Q+ evaluation mode (Phase 8).
 
     Precedence: explicit arg > PRIME_RL_ADV_Q_PLUS_MODE env var > "auto".
     "auto" picks the flash continuation kernel on an Ampere+ CUDA device (max
     throughput) and the arch-agnostic HF shared-o-cache path otherwise (CPU /
     pre-Ampere). Modes: "naive" | "shared_o" | "kernel" | "auto".
+
+    split_adapters (testbed architecture 3): "naive" and "shared_o" read the context
+    through V's adapter and the action through Q+'s, as the warm start trained them.
+    The kernel's prefill sends the context through Q+'s adapter, so it cannot be used:
+    "auto" then picks "shared_o", as it does wherever the kernel is not available, and
+    an explicit "kernel" is an error.
     """
     if mode is None:
         mode = os.environ.get("PRIME_RL_ADV_Q_PLUS_MODE", "auto")
+    if split_adapters:
+        if mode == "auto":
+            _log_split_reading_once()
+            return "shared_o"
+        if mode == "kernel":
+            raise NotImplementedError(
+                "q_plus_mode 'kernel' cannot read split adapters: its prefill sends the context "
+                "through the Q+ adapter. Use 'auto' or 'shared_o' (or 'naive')."
+            )
     if mode == "auto":
         from prime_rl.orchestrator.value_networks_q_plus_kernel import _HAS_FLASH_ATTN
 
@@ -182,6 +202,22 @@ def _resolve_q_plus_mode(mode: str | None, device: torch.device) -> str:
     return mode
 
 
+_SPLIT_READING_LOGGED = False
+
+
+def _log_split_reading_once() -> None:
+    """One log line per process: which Q+ reading "auto" picks with split adapters."""
+    global _SPLIT_READING_LOGGED
+    if _SPLIT_READING_LOGGED:
+        return
+    _SPLIT_READING_LOGGED = True
+    _LOGGER.info(
+        "split adapters: q_plus_mode 'auto' reads Q+ with 'shared_o' (one prefill of the context "
+        "through V's adapter, each action through Q+'s adapter); the batched kernel cannot read "
+        "split adapters"
+    )
+
+
 def _build_per_decision_point_value_tensors(
     samples: list[TrainingSample],
     backbone: ValueNetworkBackbone,
@@ -200,7 +236,7 @@ def _build_per_decision_point_value_tensors(
     """
     backbone.eval()
     device = next(backbone.parameters()).device
-    mode = _resolve_q_plus_mode(q_plus_mode, device)
+    mode = _resolve_q_plus_mode(q_plus_mode, device, bool(getattr(backbone, "split_adapters", False)))
     records: list[dict] = []
     with torch.no_grad():
         for s_idx, sample in enumerate(samples):

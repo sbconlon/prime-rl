@@ -30,7 +30,7 @@ import uvicorn
 from fastapi import FastAPI, Request, Response
 from transformers import AutoModel
 
-from prime_rl.advantage_server.compute import compute_advantages_and_targets
+from prime_rl.advantage_server.compute import _resolve_q_plus_mode, compute_advantages_and_targets
 from prime_rl.advantage_trainer.ckpt import load_warm_start
 from prime_rl.advantage_server._prof import (
     new_request_id,
@@ -101,8 +101,17 @@ def create_app(config: AdvantageServerConfig) -> FastAPI:
         )
         base = AutoModel.from_pretrained(cfg.model_name, dtype=dtype)
         backbone = ValueNetworkBackbone(
-            base, lora_config=cfg.lora, polyak_tau=cfg.polyak_tau
+            base, lora_config=cfg.lora, polyak_tau=cfg.polyak_tau, split_adapters=cfg.split_adapters
         )
+        if cfg.split_adapters:
+            # Fails here, before the first request, when PRIME_RL_ADV_Q_PLUS_MODE asks
+            # for the batched kernel: it cannot read split adapters.
+            q_plus_mode = _resolve_q_plus_mode(None, device, split_adapters=True)
+            _LOGGER.info(
+                "Advantage Server: adapters split by position (context through V's adapter, "
+                "Q+'s adapter on the action tokens); Q+ read with mode %r",
+                q_plus_mode,
+            )
         backbone = backbone.to(device=device, dtype=dtype)
         if cfg.warm_start_path:
             load_warm_start(backbone, cfg.warm_start_path)
@@ -255,8 +264,26 @@ def create_app(config: AdvantageServerConfig) -> FastAPI:
                     media_type="application/json",
                 )
 
-        body = await request.body()
         backbone: ValueNetworkBackbone = app.state.backbone
+        # The trainer says so when its adapters are split by position (it sends nothing
+        # otherwise). The weights have the same names and shapes either way, so a
+        # server and a trainer that disagree would run on without an error; refuse
+        # the weights instead. Checked before they are touched.
+        sent_split = request.query_params.get("split_adapters") == "1"
+        served_split = bool(getattr(backbone, "split_adapters", False))
+        if sent_split != served_split:
+            message = (
+                f"split_adapters mismatch: the Advantage Trainer has split_adapters = {sent_split}, "
+                f"this Advantage Server has split_adapters = {served_split}"
+            )
+            _LOGGER.error("update_weights refused: %s", message)
+            return Response(
+                status_code=409,
+                content=msgspec.json.encode({"error": message}),
+                media_type="application/json",
+            )
+
+        body = await request.body()
         loop = asyncio.get_event_loop()
 
         def _do_load() -> tuple[int, int]:

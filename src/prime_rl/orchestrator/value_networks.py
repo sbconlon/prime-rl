@@ -70,7 +70,9 @@ class ValueNetworkConfig:
     # Adapters split by position (testbed architecture 3): the context always goes through
     # V's adapter (slot 0), and Q+'s adapter (slot 1) acts on the action's tokens alone.
     # The action still attends to the whole context. V and Q+ read the same encoding of
-    # it, and both losses train that encoding. Warm start and push_eval only.
+    # it, and both losses train that encoding. Wired for the warm start, the scorers and
+    # the action-level online path (Advantage Server and Trainer, algorithm "arm"); the
+    # token-level Q+ readings refuse it.
     split_adapters: bool = False
 
 
@@ -257,6 +259,7 @@ class ValueNetworkBackbone(nn.Module):
         batch, seq = input_ids.shape
         extra_kwargs: dict[str, Tensor] = {}
         if slot == Q_PLUS_SLOT:
+            self._refuse_split("a whole-row Q+ forward")
             extra_kwargs["attention_mask"] = self._build_strict_causal_mask(
                 seq, input_ids.device
             )
@@ -265,6 +268,26 @@ class ValueNetworkBackbone(nn.Module):
         # Both AutoModel.from_pretrained's BaseModelOutputWithPast and direct
         # Qwen2Model output expose `last_hidden_state`.
         return output.last_hidden_state  # [batch, seq, hidden]
+
+    def _refuse_split(self, what: str) -> None:
+        """With split adapters the context belongs to V's adapter. A reading that sends
+        the context through Q+'s adapter would run without error and give numbers the
+        networks were never trained for, so it stops here instead.
+
+        Guarded: the readings that route context tokens to the Q+ slot (forward_q_plus,
+        forward_q_plus_sampled_all_positions and its FlexAttention kernel, and the
+        prefill of forward_q_plus_action_batched). Not guarded, because they route
+        action tokens only and take the context from a cache built elsewhere: the two
+        candidate forwards and the kernels behind them. Split-aware through
+        _route_pair: forward_q_plus_action (one row), forward_q_plus_action_set,
+        forward_v_and_actions, forward_q_plus_action_shared_o."""
+        if self.split_adapters:
+            raise NotImplementedError(
+                f"{what} reads the context through the Q+ adapter, which split adapters "
+                "(split_adapters = True) do not allow. Use forward_q_plus_action, "
+                "forward_q_plus_action_set, forward_v_and_actions or "
+                "forward_q_plus_action_shared_o."
+            )
 
     def forward_v(self, input_ids: Tensor) -> Tensor:
         """V(o_k): scalar per batch element, read at the last position of input_ids.
@@ -283,6 +306,7 @@ class ValueNetworkBackbone(nn.Module):
         For batched observations all batch elements share the same action_id.
         Per-batch action_ids would be a thin wrapper on top of this.
         """
+        self._refuse_split("forward_q_plus (single-token, strict causal)")
         batch = observation_ids.shape[0]
         action_tensor = torch.full(
             (batch, 1),
@@ -641,6 +665,7 @@ class ValueNetworkBackbone(nn.Module):
             _HAS_FLEX_ATTN,
             forward_q_plus_sampled_all_positions_flex_kernel,
         )
+        self._refuse_split("forward_q_plus_sampled_all_positions (token-level)")
         if use_flex_attn is None:
             use_flex_attn = _HAS_FLEX_ATTN and input_ids.device.type == "cuda"
         if use_flex_attn:
@@ -670,6 +695,7 @@ class ValueNetworkBackbone(nn.Module):
         batch, seq = input_ids.shape
         extra_kwargs: dict[str, Tensor] = {}
         if slot == Q_PLUS_SLOT:
+            self._refuse_split("an all-positions Q+ forward (token-level)")
             extra_kwargs["attention_mask"] = self._build_strict_causal_mask(
                 seq, input_ids.device
             )

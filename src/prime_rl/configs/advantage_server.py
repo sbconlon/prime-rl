@@ -63,6 +63,18 @@ class AdvantageServerConfig(BaseConfig):
         ),
     ] = 0.005
 
+    split_adapters: Annotated[
+        bool,
+        Field(
+            description=(
+                "Adapters split by position (testbed architecture 3): the context goes "
+                "through V's adapter and Q+'s adapter acts on the action's tokens alone. "
+                "MUST equal the Advantage Trainer's model.split_adapters and the setting "
+                "the warm-start weights were trained with. Action-level ARM only."
+            ),
+        ),
+    ] = False
+
     host: Annotated[
         str,
         Field(description="HTTP server host. Use '0.0.0.0' for cross-node access; '127.0.0.1' for local-only."),

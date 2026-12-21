@@ -69,6 +69,12 @@ from prime_rl.utils.logger import get_logger, setup_logger
 # ---------------------------------------------------------------------------
 
 
+class SplitAdaptersMismatch(RuntimeError):
+    """The Advantage Server and the Advantage Trainer disagree about split_adapters.
+    Never retried and never downgraded to a warning: the weights have the same names
+    and shapes either way, so the run would go on with a wrong reading."""
+
+
 def _serialize_trainable_state_dict(backbone: ValueNetworkBackbone) -> bytes:
     """Serialize only the trainable parameters (LoRA + value heads) via torch.save.
 
@@ -103,6 +109,10 @@ def _post_weights(
     try:
         body = _serialize_trainable_state_dict(backbone)
         params = None if weight_step is None else {"weight_step": str(int(weight_step))}
+        if getattr(backbone, "split_adapters", False):
+            # Said only when it is on, so a run without split adapters sends what it
+            # always sent. The server refuses weights whose layout is not its own.
+            params = {**(params or {}), "split_adapters": "1"}
         with httpx.Client(timeout=timeout) as client:
             response = client.post(
                 f"{server_url.rstrip('/')}/update_weights",
@@ -110,9 +120,15 @@ def _post_weights(
                 params=params,
                 headers={"Content-Type": "application/octet-stream"},
             )
+        if response.status_code == 409:
+            raise SplitAdaptersMismatch(
+                f"the Advantage Server at {server_url} refused the value weights: {response.text[:300]}"
+            )
         if response.status_code != 200:
             return f"server responded {response.status_code}: {response.text[:200]}"
         return None
+    except SplitAdaptersMismatch:
+        raise
     except Exception as exc:
         return f"{type(exc).__name__}: {exc}"
 
@@ -126,6 +142,9 @@ def _broadcast_weights(
     Errors are non-fatal -- the Trainer continues, the Server runs one
     step with stale weights. Repeated failures suggest a real connectivity
     problem and the operator should investigate.
+
+    One exception: a server that refuses the weights because its adapter layout
+    differs (split_adapters) raises SplitAdaptersMismatch and stops the trainer.
     """
     error = _post_weights(backbone, server_url, timeout=timeout)
     if error is not None:
@@ -418,6 +437,11 @@ def _train_step(
     measured (MasterWeightAdamW, or clipping on) the metrics carry "gnorm":
     per optimizer group, the largest pre-clip norm over the cycle's steps.
     """
+    if algorithm == "arm" and getattr(backbone, "split_adapters", False):
+        raise NotImplementedError(
+            "the token-level ARM cycle reads the context through the Q+ adapter; split adapters "
+            "are wired for the action-level cycle only (_train_step_action)"
+        )
     device = next(backbone.parameters()).device
     backbone.train()
 
@@ -745,8 +769,10 @@ def train(config: AdvantageTrainerConfig) -> None:
         json_logging=config.log.json_logging,
     )
     logger.info(f"Starting Advantage Trainer (algorithm={config.algorithm})")
-    if config.model.split_adapters:
-        raise NotImplementedError("model.split_adapters is not wired into the online Advantage Trainer yet")
+    if config.model.split_adapters and config.algorithm != "arm":
+        raise NotImplementedError(
+            "model.split_adapters is wired for the action-level algorithm only (algorithm = 'arm')"
+        )
     logger.info(f"Loading value backbone from {config.model.base_model_name}")
 
     # Match the AdvSrv's CUDA + BF16 placement (server.py). FP32 on a
@@ -764,9 +790,16 @@ def train(config: AdvantageTrainerConfig) -> None:
         base_model,
         lora_config=config.model.lora,
         polyak_tau=config.polyak_tau,
+        split_adapters=config.model.split_adapters,
     )
     backbone = backbone.to(device=device, dtype=dtype)
     logger.success("Value backbone loaded")
+    if config.model.split_adapters:
+        logger.info(
+            "Adapters split by position: the context goes through V's adapter and Q+'s adapter "
+            "acts on the action tokens. The Q+ loss trains V's adapter too, so V's gradient "
+            "norm and its clip include that part."
+        )
 
     # Action-level ARM: tokenizer for the executed-action -> Q+ token-ids (shared
     # tokenize_action helper). Best-effort; the per-token (token-level/PPO) path

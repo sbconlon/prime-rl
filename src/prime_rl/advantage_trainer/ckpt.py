@@ -57,6 +57,37 @@ def _trainable_state_dict(backbone: nn.Module) -> dict[str, torch.Tensor]:
     }
 
 
+SPLIT_KEY = "split_adapters"
+
+
+def check_split_adapters(payload: dict, backbone: nn.Module, where: str) -> None:
+    """Stop when a value_state.pt was written with the other adapter layout.
+
+    The weights of the two layouts have the same names and shapes: a file trained
+    with adapters split by position loads into a plain backbone (and the reverse)
+    without any error, and the values are then read in a way they were never trained
+    for. Files written since this check exists record the layout and are compared
+    with the backbone. An older file records nothing: the layout is then whatever
+    the config says, never a guess from the weights, and a warning says so when the
+    config asks for split adapters.
+    """
+    wanted = bool(getattr(backbone, "split_adapters", False))
+    if SPLIT_KEY not in payload:
+        if wanted:
+            get_logger().warning(
+                f"{where}: this value_state.pt does not record split_adapters (written before the "
+                f"field existed). Reading it as split_adapters = True because the config says so."
+            )
+        return
+    recorded = bool(payload[SPLIT_KEY])
+    if recorded != wanted:
+        raise ValueError(
+            f"{where}: the value weights were written with split_adapters = {recorded}, "
+            f"the backbone they are loaded into has split_adapters = {wanted}. "
+            f"Set split_adapters = {recorded} in the config of every process that loads them."
+        )
+
+
 class AdvantageCheckpointManager:
     """Save / load AdvTrainer state at training-step granularity.
 
@@ -107,6 +138,9 @@ class AdvantageCheckpointManager:
             "step": step,
             "trainable_state_dict": _trainable_state_dict(backbone),
         }
+        if hasattr(backbone, SPLIT_KEY):
+            # The adapter layout the weights belong to (see check_split_adapters).
+            payload[SPLIT_KEY] = bool(backbone.split_adapters)
         if not self.skip_optimizer:
             payload["optimizer_state_dict"] = optimizer.state_dict()
 
@@ -127,6 +161,7 @@ class AdvantageCheckpointManager:
         start_time = time.perf_counter()
 
         payload = torch.load(path / "value_state.pt", map_location="cpu", weights_only=False)
+        check_split_adapters(payload, backbone, f"AdvTrainer load ({path / 'value_state.pt'})")
 
         # Move trainable tensors to the backbone's device + dtype before loading.
         # Use the first trainable param as the device/dtype reference.
@@ -236,6 +271,7 @@ def load_warm_start(backbone: nn.Module, path: str | Path) -> None:
     """
     logger = get_logger()
     payload = torch.load(path, map_location="cpu", weights_only=False)
+    check_split_adapters(payload, backbone, f"load_warm_start ({path})")
     first_trainable = next(p for p in backbone.parameters() if p.requires_grad)
     state_dict = {
         name: t.to(device=first_trainable.device, dtype=first_trainable.dtype)

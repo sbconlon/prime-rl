@@ -55,11 +55,22 @@ def average_trainable(payloads: list[dict]) -> dict:
             acc += p["trainable_state_dict"][n].to(torch.float32)
         mean[n] = (acc / len(payloads)).to(first[n].dtype)
     steps = [int(p["step"]) for p in payloads if "step" in p]
-    return {
+    out = {
         "step": max(steps) if steps else 0,
         "trainable_state_dict": mean,
         "averaged_from_steps": steps,
     }
+    # The adapter layout the weights belong to (advantage_trainer.ckpt.check_split_adapters):
+    # kept when the inputs record it, and they must agree. Inputs of which only some
+    # record it are refused; the layout of the others would be a guess.
+    recorded = [bool(p["split_adapters"]) for p in payloads if "split_adapters" in p]
+    if recorded:
+        if len(recorded) != len(payloads):
+            raise ValueError("only some of the inputs record split_adapters; average files of one run")
+        if len(set(recorded)) != 1:
+            raise ValueError("the inputs disagree about split_adapters")
+        out["split_adapters"] = recorded[0]
+    return out
 
 
 def average_states(config: AverageStatesConfig) -> dict:
