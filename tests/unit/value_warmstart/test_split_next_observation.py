@@ -1,7 +1,8 @@
 """Architecture 3 with architecture 7's first stage: the context goes through V's adapter, and
 Q+'s adapter, on the action and on the observation behind it, first learns to predict that
 observation. The loss must be the one of plain forwards with each position's own adapter, the
-stage must move Q+'s adapter alone, and the values must train and score on top of it."""
+stage must move Q+'s adapter alone, and the values must train and score on top of it.
+With next_observation_context the stage moves the context adapter (V's) as well, and nothing else."""
 
 import json
 
@@ -81,10 +82,11 @@ def test_the_loss_reaches_both_adapters_but_never_the_heads():
     assert not any("head" in n or n.endswith((".lora_A.2", ".lora_B.2")) for n in got)
 
 
-def _run(tmp_path, out, passes):
+def _run(tmp_path, out, passes, context=False):
     cfg = _config(
         tmp_path, tmp_path / "r.msgpack", out, max_epochs=3, v_learning_rate=3e-3, q_plus_learning_rate=3e-3,
         max_grad_norm=1.0, next_observation_passes=passes, next_observation_learning_rate=1e-2,
+        next_observation_context=context,
     )
     cfg.model.split_adapters = True
     bb = _bb()
@@ -117,15 +119,52 @@ def test_the_stage_moves_q_plus_adapter_alone_and_the_values_train_on_top(tmp_pa
     assert v1 == pytest.approx(v2, abs=1e-5) and q1 == pytest.approx(q2, abs=1e-5)
 
 
-def test_a_finished_stage_is_loaded_into_a_split_network(tmp_path, monkeypatch):
+def test_with_the_context_flag_the_stage_moves_both_adapters_and_nothing_else(tmp_path):
     _file(tmp_path)
-    first, _ = _run(tmp_path, "out", 2)
+    start = {n: p.clone() for n, p in _bb().named_parameters()}
+    both, s2 = _run(tmp_path, "both", 20, context=True)
+    curve = json.loads((tmp_path / "both/next_observation/curve.json").read_text())["curve"]
+    assert curve[-1]["loss_per_token"] < 0.8 * curve[0]["loss_per_token"]
+    kept = torch.load(tmp_path / "both/next_observation/checkpoints/step_0/trainer/value_state.pt", weights_only=False)
+    moved = {n for n, p in kept["trainable_state_dict"].items() if not torch.equal(p, start[n])}
+    # V's adapter (the context) and Q+'s adapter (action and observation); no head, not V-hat's adapter
+    assert all(n.endswith((".lora_A.0", ".lora_B.0", ".lora_A.1", ".lora_B.1")) for n in moved), moved
+    for end in (".lora_A.0", ".lora_B.0", ".lora_A.1", ".lora_B.1"):
+        assert any(n.endswith(end) for n in moved), end
+    # the values train on top of it, to other numbers than with Q+'s adapter alone
+    _, s1 = _run(tmp_path, "alone", 20)
+    for e in s2["epochs"]:
+        assert e["l_v"] == e["l_v"] and e["l_q"] == e["l_q"]
+    assert s1["epochs"][-1]["l_q"] != s2["epochs"][-1]["l_q"] and s1["epochs"][-1]["l_v"] != s2["epochs"][-1]["l_v"]
+    # the saved weights score alike
+    score = lambda x: build_value_fn(x, _CharTok(), CPU)(CTX.tolist(), ACTS)
+    again = _bb(trained=True)
+    load_warm_start(again, tmp_path / "both/checkpoints/step_0/trainer/value_state.pt")
+    (v1, q1), (v2, q2) = score(again), score(both)
+    assert v1 == pytest.approx(v2, abs=1e-5) and q1 == pytest.approx(q2, abs=1e-5)
+
+
+def test_the_context_flag_needs_the_stage_and_split_adapters(tmp_path):
+    _file(tmp_path)
+    with pytest.raises(ValueError, match="next_observation_context"):
+        _run(tmp_path, "no-stage", 0, context=True)
+    cfg = _config(
+        tmp_path, tmp_path / "r.msgpack", "no-split", next_observation_passes=2, next_observation_context=True
+    )
+    with pytest.raises(ValueError, match="next_observation_context"):
+        tr.train(cfg, backbone=_bb(split=False), tokenizer=_CharTok())
+
+
+@pytest.mark.parametrize("context", [False, True])
+def test_a_finished_stage_is_loaded_into_a_split_network(tmp_path, monkeypatch, context):
+    _file(tmp_path)
+    first, _ = _run(tmp_path, "out", 2, context)
     import shutil
 
     shutil.rmtree(tmp_path / "out/resume")
     monkeypatch.setattr(
         ValueNetworkBackbone, "next_observation_loss", lambda *a, **k: pytest.fail("the stage ran twice")
     )
-    second, _ = _run(tmp_path, "out", 2)
+    second, _ = _run(tmp_path, "out", 2, context)
     for (n, p), q in zip(first.named_parameters(), second.parameters()):
         assert torch.equal(p, q), n

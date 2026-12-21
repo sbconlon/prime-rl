@@ -328,8 +328,9 @@ class WarmStartTrainConfig(BaseConfig):
             ge=0,
             description=(
                 "Before the values, train Q+'s adapter for this many passes to predict the observation "
-                "that follows each action (testbed architecture 7). V is not touched. 0 = off. Needs "
-                "data.read_once. A run cut inside this stage starts it again."
+                "that follows each action (testbed architecture 7). V is not touched, unless "
+                "next_observation_context is set. 0 = off. Needs data.read_once. A run cut inside this "
+                "stage starts it again."
             ),
         ),
     ] = 0
@@ -341,6 +342,15 @@ class WarmStartTrainConfig(BaseConfig):
         float,
         Field(gt=0.0, description="Learning rate of the next-observation stage (same warmup and decay)."),
     ] = 1e-4
+    next_observation_context: Annotated[
+        bool,
+        Field(
+            description=(
+                "With model.split_adapters: the next-observation stage also trains the adapter that reads "
+                "the context (V's), which Q+ reads the context through as well. False = Q+'s adapter alone."
+            ),
+        ),
+    ] = False
     milestone_every_steps: Annotated[
         int,
         Field(

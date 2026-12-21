@@ -170,7 +170,11 @@ def _in_groups(next_obs: list, limit: int) -> list[list]:
 def pretrain_next_observation(config: WarmStartTrainConfig, backbone, tokenizer, dataset: ReadOnceDataset, device) -> None:
     """Stage one of testbed architecture 7: Q+'s adapter alone learns to predict what follows an
     action, over the same readings as the values. Every token counts the same. The result is kept
-    in output_dir/next_observation; when it is there, it is loaded instead."""
+    in output_dir/next_observation; when it is there, it is loaded instead.
+
+    With next_observation_context (split adapters) the adapter that reads the context, V's, is
+    trained by the same loss. Each adapter is a group of its own, so each is clipped on its own,
+    as in the value passes."""
     logger = get_logger()
     folder = Path(config.output_dir) / "next_observation"
     keeper = AdvantageCheckpointManager(folder, CheckpointConfig(skip_optimizer=True))
@@ -178,8 +182,19 @@ def pretrain_next_observation(config: WarmStartTrainConfig, backbone, tokenizer,
         load_warm_start(backbone, keeper.get_ckpt_path(0) / "value_state.pt")
         logger.info(f"Next observation: already trained, loaded from {folder}")
         return
-    params = [p for n, p in backbone.named_parameters() if n.endswith((".lora_A.1", ".lora_B.1"))]
-    optimizer = MasterWeightAdamW([{"params": params, "lr": config.next_observation_learning_rate}])
+    # Q+'s adapter first: the logged norm and coherence of group 0 stay comparable between runs.
+    slots = (1, 0) if config.next_observation_context else (1,)
+    optimizer = MasterWeightAdamW(
+        [
+            {
+                "params": [
+                    p for n, p in backbone.named_parameters() if n.endswith((f".lora_A.{k}", f".lora_B.{k}"))
+                ],
+                "lr": config.next_observation_learning_rate,
+            }
+            for k in slots
+        ]
+    )
     passes, size = config.next_observation_passes, config.data.batch_size
     per_pass = -(-len(dataset) // size)
     total = passes * per_pass
@@ -196,7 +211,8 @@ def pretrain_next_observation(config: WarmStartTrainConfig, backbone, tokenizer,
             rate = config.next_observation_learning_rate * lr_scale(
                 step, config.warmup_steps, total, config.lr_decay, config.lr_final_scale
             )
-            optimizer.param_groups[0]["lr"] = rate
+            for param_group in optimizer.param_groups:
+                param_group["lr"] = rate
             backbone.zero_grad(set_to_none=True)
             for reading, group in (
                 (dataset[i], g) for i in batch for g in _in_groups(dataset[i].next_obs, NEXT_OBS_TOKENS_AT_ONCE)
@@ -211,7 +227,7 @@ def pretrain_next_observation(config: WarmStartTrainConfig, backbone, tokenizer,
                 (loss / tokens_per_batch).backward()
                 for k, x in (("loss", float(loss)), ("tokens", n), ("right", right), ("observations", len(obs))):
                     sums[k] += x
-            sums["norm"] = max(sums["norm"], optimizer.step(max_grad_norm=config.max_grad_norm)[0])
+            sums["norm"] = max(sums["norm"], *optimizer.step(max_grad_norm=config.max_grad_norm))
             step += 1
             sums["steps"] += 1
             if sums["steps"] == (config.ckpt_every_steps or 100) or step == total:
@@ -270,6 +286,8 @@ def train(
         raise ValueError("model.split_adapters needs data.read_once")
     if config.next_observation_passes and not config.data.read_once:
         raise ValueError("next_observation_passes needs data.read_once = true")
+    if config.next_observation_context and not (config.next_observation_passes and config.model.split_adapters):
+        raise ValueError("next_observation_context needs next_observation_passes and model.split_adapters")
 
     if torch.cuda.is_available():
         device = torch.device("cuda")
@@ -386,8 +404,9 @@ def train(
         )
     if config.next_observation_passes and global_step == 0:
         logger.info(
-            f"Next observation first: {config.next_observation_passes} passes; "
-            f"{rows.n_without_next_obs} targets are followed by none"
+            f"Next observation first: {config.next_observation_passes} passes"
+            + (", the context adapter is trained too" if config.next_observation_context else "")
+            + f"; {rows.n_without_next_obs} targets are followed by none"
         )
         pretrain_next_observation(config, backbone, tokenizer, dataset, device)
         optimizer.sync_from_params()  # the masters follow the weights just trained
