@@ -85,7 +85,9 @@ def _three_dps():
         ([_sample(_three_dps())], 0.0, False, {}),
         ([_sample(_three_dps()), _sample([_dp(0, 2, ["a", "b"], 1)])], 1.0, True, {}),
         ([_sample(_three_dps())], 1.0, True, {"gamma": 0.9}),
-        ([_sample(_three_dps())], 1.0, True, {"n_step": 1}),
+        # a horizon as long as the episode; a shorter one without v_hat is refused now
+        # (it used to count the missing bootstrap value as 0), see test_nstep.py
+        ([_sample(_three_dps())], 1.0, True, {"n_step": 3}),
     ],
 )
 def test_defaults_reproduce_old_targets(samples, reward, terminal, kw):

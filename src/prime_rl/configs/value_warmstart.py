@@ -357,6 +357,33 @@ class WarmStartTrainConfig(BaseConfig):
             ),
         ),
     ] = 3
+    n_step: Annotated[
+        int | None,
+        Field(
+            ge=1,
+            description=(
+                "n-step targets (branched data with read_once): from pass bootstrap_from_epoch on, the "
+                "target of a decision point is V-hat of the state n_step turns later in the same recorded "
+                "game, or the game's real result where it ends within n_step turns (the n-step return of "
+                "RL training). V-hat is this run's own V at the end of the pass before, kept under "
+                "output_dir/bootstrap. None = the final result everywhere, in every pass."
+            ),
+        ),
+    ] = None
+    bootstrap_from_epoch: Annotated[
+        int,
+        Field(
+            ge=0,
+            description=(
+                "With n_step: the first pass (counted from 0) that uses n-step targets. Passes before it "
+                "use final results, so that V-hat comes from a V that has learned something."
+            ),
+        ),
+    ] = 1
+    bootstrap_clamp: Annotated[
+        bool,
+        Field(description="With n_step: clamp V-hat into [0, 1], the range of a game's result."),
+    ] = True
     output_dir: Annotated[
         Path,
         Field(description="Output dir; value_state.pt is written under checkpoints/step_0/trainer/."),
@@ -369,6 +396,12 @@ class WarmStartTrainConfig(BaseConfig):
         LogConfig,
         Field(description="Logging configuration."),
     ] = LogConfig()
+
+    @model_validator(mode="after")
+    def _n_step_options(self) -> "WarmStartTrainConfig":
+        if self.n_step is not None and not (self.data.kind == "branched" and self.data.read_once):
+            raise ValueError("n_step needs data.kind = 'branched' and data.read_once = true")
+        return self
 
 
 ELICIT_DEFAULT = (

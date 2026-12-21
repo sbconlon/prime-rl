@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import json
 import math
+import time
 from collections import defaultdict
 from pathlib import Path
 from typing import Iterator
@@ -51,6 +52,7 @@ from prime_rl.configs.value_warmstart import WarmStartTrainConfig
 from prime_rl.orchestrator.value_networks import ValueNetworkBackbone
 from prime_rl.utils.config import cli
 from prime_rl.utils.logger import setup_logger
+from prime_rl.value_warmstart.bootstrap import read_table, sweep_v, table_path, write_table
 from prime_rl.value_warmstart.contrast_eval import (
     build_q_fn,
     contrast_pairs,
@@ -109,6 +111,7 @@ def _load_dataset(config: WarmStartTrainConfig):
             forced_step_only=config.data.forced_step_only,
             extra=[(e.path, e.forced_step_only) for e in config.data.extra],
             only_games=only,
+            n_step=getattr(config, "n_step", None),
         )
         if only is not None and ds.game_ids != only:
             raise ValueError(f"{len(only - ds.game_ids)} of the {len(only)} games in games_path are not in the data")
@@ -245,6 +248,13 @@ def train(
             f"Read once: {len(rows)} samples -> {len(dataset)} readings a pass {dataset.counts()} "
             f"(later turns thinned by {thin})"
         )
+    if config.n_step is not None:
+        logger.info(
+            f"n-step targets from pass {config.bootstrap_from_epoch + 1} on: n_step={config.n_step}. "
+            f"{rows.n_boot_targets} targets have a state {config.n_step} turn(s) later in their game "
+            f"({len(rows.boot_slots)} states in {len(rows.boot_units)} contexts, "
+            f"{sum(len(u) for u in rows.boot_units)} tokens kept); the others keep the real result."
+        )
 
     def _batches(epoch: int) -> Iterator[list[int]]:
         if read_once:
@@ -296,6 +306,13 @@ def train(
             f"/{n_batches_per_epoch}) from {resume_manager.get_ckpt_path(last)}"
         )
     start_epoch, start_batch = divmod(global_step, n_batches_per_epoch)
+    if config.n_step is not None:
+        # A table belongs to the weights it was scored with. A run that starts over, or
+        # that was rolled back to an earlier restart point, scores the later passes anew.
+        for old in sorted((Path(config.output_dir) / "bootstrap").glob("epoch_*.json")):
+            if global_step == 0 or int(old.stem.split("_")[1]) > start_epoch:
+                logger.info(f"n-step targets: removing {old}, written by an earlier attempt")
+                old.unlink()
     backbone.train()
     summary: dict = {
         "dataset_kind": config.data.kind,
@@ -325,6 +342,8 @@ def train(
         with open(summary_path) as f:
             previous = json.load(f)
         summary["epochs"] = list(previous.get("epochs", []))[:start_epoch]
+        if previous.get("bootstrap"):
+            summary["bootstrap"] = [b for b in previous["bootstrap"] if b["epoch"] < start_epoch]
         if summary["epochs"]:
             summary["final"] = summary["epochs"][-1]
     if global_step >= total_steps:
@@ -443,8 +462,93 @@ def train(
         if due or (end_of_pass and config.milestone_each_pass):
             _milestone(step_now, epoch_now, run_l_v, run_l_q)
 
+    def _bootstrap(epoch: int, mid_epoch: bool) -> None:
+        """Switch this pass's targets to n-step returns (value_warmstart.bootstrap).
+        V-hat is V as it stands now, at the end of the pass before; a resumed job reads
+        the table that was written then."""
+        dataset.set_epoch(epoch)
+        targets = sorted({o for it in dataset.items for o in it.origin})
+        need = sorted({s for o in targets if (s := rows.slot_of(*o)) is not None})
+        path = table_path(config.output_dir, epoch)
+        if path.exists():
+            table = read_table(path)
+            if (table["n_step"], table["clamp"], table["slots"]) != (config.n_step, config.bootstrap_clamp, need):
+                raise ValueError(
+                    f"{path} was written for other settings or other data (n_step, bootstrap_clamp, the "
+                    "states this pass needs). Use the same config and data, or another output_dir."
+                )
+            sweep = dict(table["sweep"], source=f"read from {path}")
+        else:
+            if mid_epoch:
+                raise ValueError(
+                    f"Cannot resume inside pass {epoch + 1}: {path} is missing. V-hat for this pass is V at "
+                    "the end of the pass before, and the weights now loaded are later ones."
+                )
+            started = time.monotonic()
+            want: dict[int, list[int]] = defaultdict(list)
+            for s in need:
+                unit, length = rows.boot_slots[s]
+                want[unit].append(length)
+
+            def _tick(done: int, of: int) -> None:
+                if done % 200 == 0:
+                    logger.info(f"n-step sweep before pass {epoch + 1}: batch {done}/{of}")
+
+            raw = sweep_v(backbone, rows.boot_units, dict(want), device, on_batch=_tick)
+            values = [raw[rows.boot_slots[s]] for s in need]
+            sweep = {
+                "states": len(need),
+                "contexts": len(want),
+                "minutes": (time.monotonic() - started) / 60.0,
+                "v_hat_min": min(values, default=0.0),
+                "v_hat_max": max(values, default=0.0),
+                "outside_0_1": sum(v < 0.0 or v > 1.0 for v in values) / max(len(values), 1),
+                "global_step": global_step,
+            }
+            if config.bootstrap_clamp:
+                values = [min(1.0, max(0.0, v)) for v in values]
+            table = {
+                "epoch": epoch, "n_step": config.n_step, "clamp": config.bootstrap_clamp,
+                "slots": need, "values": values, "sweep": sweep,
+            }
+            write_table(path, table)
+            sweep = dict(sweep, source="scored now")
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+        rows.apply_bootstrap(dict(zip(table["slots"], table["values"])))
+        dataset.refresh_targets(rows)
+        boot = [o for o in targets if rows.slot_of(*o) is not None]
+        now = {o: float(rows[o[0]].decision_point_targets[o[1]].v_target) for o in targets}
+        final = {o: rows.final_result(*o) for o in targets}
+        n_all = max(len(targets), 1)
+        stats = {
+            "epoch": epoch,
+            "n_step": config.n_step,
+            "targets": len(targets),
+            "from_v_hat": len(boot),
+            "real_results": len(targets) - len(boot),
+            "mean_final_result": sum(final.values()) / n_all,
+            "mean_target": sum(now.values()) / n_all,
+            "rms_change": math.sqrt(sum((now[o] - final[o]) ** 2 for o in boot) / max(len(boot), 1)),
+            **sweep,
+        }
+        summary["bootstrap"] = [b for b in summary.get("bootstrap", []) if b["epoch"] != epoch] + [stats]
+        logger.info(
+            f"n-step targets for pass {epoch + 1} (n_step={config.n_step}, V-hat = V at step {sweep['global_step']}, "
+            f"{sweep['source']}): {sweep['states']} states in {sweep['contexts']} contexts, "
+            f"{sweep['minutes']:.1f} min; V-hat {sweep['v_hat_min']:.3f} to {sweep['v_hat_max']:.3f}, "
+            f"{100 * sweep['outside_0_1']:.1f} % outside [0, 1]"
+            + (" (clamped)" if config.bootstrap_clamp else "")
+            + f" | this pass: {len(targets)} targets, {len(boot)} from V-hat "
+            f"({100 * len(boot) / n_all:.1f} %), {len(targets) - len(boot)} real results | mean target "
+            f"{stats['mean_final_result']:.4f} (final results) -> {stats['mean_target']:.4f}, "
+            f"rms change of the V-hat targets {stats['rms_change']:.4f}"
+        )
+
     for epoch in range(start_epoch, config.max_epochs):
         skip = start_batch if epoch == start_epoch else 0
+        if config.n_step is not None and epoch >= config.bootstrap_from_epoch:
+            _bootstrap(epoch, mid_epoch=skip > 0)
         if skip and progress:
             epoch_l_v = float(progress.get("epoch_l_v", 0.0))
             epoch_l_q = float(progress.get("epoch_l_q", 0.0))
