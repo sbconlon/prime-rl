@@ -69,3 +69,14 @@ def test_launcher_mapping_with_override_is_four_local_to_two_physical(monkeypatc
     assert mapping == {0: MIG0, 1: MIG1, 2: MIG0, 3: MIG1}
     assert ",".join(map(str, [mapping[0]])) == MIG0  # what the inference subprocess gets
     assert ",".join(map(str, [mapping[3]])) == MIG1  # what the Advantage Trainer gets
+
+
+def test_override_mixes_an_index_and_a_mig_uuid(monkeypatch, capsys):
+    """vLLM needs an integer, and a second slice on the same physical GPU can only be named
+    by its UUID (job 856606, gnode03, 2026-12-25). The shared-GPU notice sorted the ids and
+    raised a TypeError on such a list."""
+    monkeypatch.setenv("PRIME_RL_PHYSICAL_GPU_IDS", f"0,{MIG1},0,{MIG1}")
+    assert get_physical_gpu_ids() == [0, MIG1, 0, MIG1]
+    out = capsys.readouterr().out
+    assert "subprocesses will share GPU(s)" in out
+    assert MIG1 in out

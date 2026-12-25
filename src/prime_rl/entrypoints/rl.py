@@ -69,7 +69,7 @@ def get_physical_gpu_ids() -> list[int | str]:
         if len(set(ids)) < len(ids):
             print(
                 f"PRIME_RL_PHYSICAL_GPU_IDS={override!r}: subprocesses will share GPU(s) "
-                f"{sorted(i for i in set(ids) if ids.count(i) > 1)}; make sure their memory fits.",
+                f"{sorted((i for i in set(ids) if ids.count(i) > 1), key=str)}; make sure their memory fits.",
                 flush=True,
             )
         return ids
