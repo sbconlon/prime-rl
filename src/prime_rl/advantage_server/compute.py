@@ -51,6 +51,7 @@ from prime_rl.transport.types import (
     DecisionPointTarget,
     TrainingSample,
 )
+from prime_rl.transport.types import ROLE_FORCED, ROLE_PREFIX
 
 
 def compute_advantages_and_targets_ppo(
@@ -243,6 +244,12 @@ def _build_per_decision_point_value_tensors(
             dps = sample.decision_points
             if not dps:
                 continue
+            # Online branching: a prefix turn (the source's turns in front of a
+            # branch root) was scored with its own rollout. It gets no forward,
+            # no target and no advantage here; its tokens stay as context.
+            dps = [dp for dp in dps if getattr(dp, "role", 0) != ROLE_PREFIX]
+            if not dps:
+                continue
             prompt_len = len(sample.prompt_ids)
             full_ids = torch.tensor(
                 [list(sample.prompt_ids) + list(sample.completion_ids)],
@@ -287,6 +294,7 @@ def _build_per_decision_point_value_tensors(
                         "response_start": dp.response_start,
                         "response_end": dp.response_end,
                         "executed_idx": dp.executed_action_idx,
+                        "role": int(getattr(dp, "role", 0)),
                         "pi_hat": dp.pi_hat,
                         "executed_action": dp.admissible_actions[dp.executed_action_idx],
                         "q_plus": q_plus_k,
@@ -459,12 +467,16 @@ def _build_paired_outputs_action(
         si = r["sample_idx"]
         for pos in range(r["response_start"], r["response_end"]):
             per_sample_adv[si][pos] = out.advantage[k]
+        # A forced action never teaches V: V(o) is the value when the policy
+        # picks the action, and this outcome followed an imposed one.
+        forced = r.get("role", 0) == ROLE_FORCED
         per_sample_dpt[si].append(
             DecisionPointTarget(
                 response_start=r["response_start"],
                 executed_action=r["executed_action"],
                 v_target=out.v_target_out[k],
                 q_plus_target=out.q_plus_target_out[k],
+                v_weight=0.0 if forced else 1.0,
             )
         )
 
@@ -533,7 +545,13 @@ def arm_diag_extras(out, records: list[dict] | None) -> dict[str, float]:
     n = len(out.advantage)
     extras = {"adv_zero_frac": sum(1 for a in out.advantage if a == 0.0) / n if n else 0.0}
     if records is not None and out.g is not None and len(records) == n and n:
-        extras["v_bias"] = sum(float(g) - float(r["v"]) for g, r in zip(out.g, records)) / n
+        # V is not trained at a forced turn (its outcome followed an imposed
+        # action), so the forced turns stay out of the V bias.
+        own = [(g, r) for g, r in zip(out.g, records) if r.get("role", 0) != ROLE_FORCED]
+        if own:
+            extras["v_bias"] = sum(float(g) - float(r["v"]) for g, r in own) / len(own)
+        if len(own) != n:
+            extras["n_forced"] = float(n - len(own))
         regret_rows = getattr(out, "regret", None)
         if regret_rows is not None:
             extras["s_mean"] = sum(sum(row) for row in regret_rows) / n
@@ -554,9 +572,12 @@ def _log_advantage_magnitudes_action(out, records: list[dict] | None = None) -> 
     n = len(adv)
     abs_adv = [abs(a) for a in adv]
     extras = arm_diag_extras(out, records)
+    # n_forced is appended only for a record that holds a forced turn, so the
+    # line of every trunk is unchanged.
+    n_forced = int(extras.get("n_forced", 0))
     _LOGGER.info(
         "ARM_DIAG n_dp=%d adv_mean=%.6f adv_absmax=%.6f vtg_mean=%.6f qtg_mean=%.6f"
-        " v_bias=%.6f adv_zero_frac=%.4f s_mean=%.6f",
+        " v_bias=%.6f adv_zero_frac=%.4f s_mean=%.6f%s",
         n,
         sum(adv) / n,
         max(abs_adv),
@@ -565,6 +586,7 @@ def _log_advantage_magnitudes_action(out, records: list[dict] | None = None) -> 
         extras.get("v_bias", float("nan")),
         extras["adv_zero_frac"],
         extras.get("s_mean", float("nan")),
+        f" n_forced={n_forced}" if n_forced else "",
     )
 
 

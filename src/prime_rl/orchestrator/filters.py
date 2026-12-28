@@ -17,6 +17,17 @@ from prime_rl.configs.orchestrator import FilterConfig
 from prime_rl.utils.logger import get_logger
 
 
+def _is_synthetic_step(step) -> bool:
+    """Online branching (plan/arm-redesign Phase 4e, O-9): a step the policy did
+    not generate in this rollout. The forced step's tokens can be improbable
+    under the policy by design (the prefilled opening), and the prefix was
+    filtered with its own rollout, so the filters read neither."""
+    branch = (step.get("extras") or {}).get("branch")
+    if not isinstance(branch, dict):
+        return False
+    return bool(branch.get("prefix")) or bool(branch.get("forced") and branch.get("online"))
+
+
 @dataclass
 class FilterResult:
     detected: bool
@@ -51,7 +62,7 @@ class GibberishFilter:
         global_idx = 0
         for step in rollout["trajectory"]:
             tokens = step["tokens"]
-            if tokens is None:
+            if tokens is None or _is_synthetic_step(step):
                 continue
             for token_id, logprob in zip(tokens["completion_ids"], tokens["completion_logprobs"]):
                 if token_id > self.token_id_threshold and logprob < self.logprob_threshold:
@@ -82,7 +93,7 @@ class RepetitionFilter:
         global_idx = 0
         for step in rollout["trajectory"]:
             tokens = step["tokens"]
-            if tokens is None:
+            if tokens is None or _is_synthetic_step(step):
                 continue
             for logprob in tokens["completion_logprobs"]:
                 if logprob > self.logprob_threshold:

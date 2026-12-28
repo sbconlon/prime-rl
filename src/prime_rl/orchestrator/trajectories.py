@@ -14,6 +14,7 @@ from transformers.tokenization_utils import PreTrainedTokenizer
 from prime_rl.orchestrator.admissible import substitute_executed_into_admissible
 from prime_rl.orchestrator.top_k import substitute_sampled_into_top_k
 from prime_rl.transport import DecisionPoint, TrainingSample
+from prime_rl.transport.types import ROLE_FORCED, ROLE_ORDINARY, ROLE_PREFIX
 from prime_rl.utils.chat_template import (
     common_prefix_len,
     deserialize_tool_calls,
@@ -52,6 +53,22 @@ def _common_prefix_len(a: list[int], b: list[int]) -> int:
     return common_prefix_len(a, b)
 
 
+def step_role(extras: dict[str, Any] | None) -> int:
+    """The role of a trajectory step in its rollout record (online branching,
+    plan/arm-redesign Phase 4d), read from the step extras: the orchestrator marks
+    the source's turns in front of a branch root ``{"prefix": True}``, and the
+    env marks the forced step it builds during a run ``{"forced": True,
+    "online": True}``. Everything else is an ordinary turn, the offline
+    collect's forced steps included (they carry no ``online`` mark)."""
+    branch = (extras or {}).get("branch")
+    if isinstance(branch, dict):
+        if branch.get("prefix"):
+            return ROLE_PREFIX
+        if branch.get("forced") and branch.get("online"):
+            return ROLE_FORCED
+    return ROLE_ORDINARY
+
+
 def _build_decision_point(
     extras: dict[str, Any] | None,
     response_start: int,
@@ -80,6 +97,7 @@ def _build_decision_point(
         # pi_hat is reserved for Phase 4; the env does not write it yet, so this
         # is None today. Reading it here keeps Phase 4 a pure env-side change.
         pi_hat=extras.get("pi_hat"),
+        role=step_role(extras),
     )
 
 
@@ -338,11 +356,17 @@ def interleave_rollout(
 
     def make_sample(tokens: dict[str, Any]) -> TrainingSample:
         """Create a new TrainingSample from a trajectory step."""
-        if has_error:
+        role = step_role(tokens.get("extras"))
+        if has_error or role == ROLE_PREFIX:
+            # A prefix turn was trained on with its own rollout: its tokens stay
+            # as context and leave the policy loss and its normaliser.
             completion_mask = [False] * len(tokens["completion_mask"])
         else:
             completion_mask = [bool(i) for i in tokens["completion_mask"]]
         completion_ids = list(tokens["completion_ids"])
+        # A forced turn's log-probabilities come from a teacher-forced scoring
+        # pass at temperature 1, so the trainer must read its tokens at 1 too.
+        turn_temperature = 1.0 if role == ROLE_FORCED else temperature
 
         routed_experts = _align_routed_experts(
             tokens.get("routed_experts"),
@@ -375,7 +399,7 @@ def interleave_rollout(
             completion_ids=completion_ids,
             completion_mask=completion_mask,
             completion_logprobs=list(tokens["completion_logprobs"]),
-            completion_temperatures=[temperature] * len(completion_ids),
+            completion_temperatures=[turn_temperature] * len(completion_ids),
             teacher_logprobs=None,
             advantages=None,
             routed_experts=routed_experts,
@@ -407,7 +431,8 @@ def interleave_rollout(
         # Extend with new completion tokens
         completion_ids = tokens["completion_ids"]
         sample.completion_ids.extend(completion_ids)
-        if has_error:
+        role = step_role(tokens.get("extras"))
+        if has_error or role == ROLE_PREFIX:
             sample.completion_mask.extend([False] * len(tokens["completion_mask"]))
         else:
             sample.completion_mask.extend(bool(i) for i in tokens["completion_mask"])
@@ -429,7 +454,8 @@ def interleave_rollout(
                 # First turn that introduces top-K -- start the field now.
                 # Compact form has no bridge entries, so no backfill is required.
                 sample.completion_top_k_token_ids = substituted
-        sample.completion_temperatures.extend([temperature] * len(completion_ids))
+        turn_temperature = 1.0 if role == ROLE_FORCED else temperature
+        sample.completion_temperatures.extend([turn_temperature] * len(completion_ids))
 
         if tokens.get("routed_experts") is not None and sample.routed_experts is not None:
             step_routed = tokens["routed_experts"]

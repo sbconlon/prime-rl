@@ -1,5 +1,15 @@
 import msgspec
 
+# Online branching (plan/arm-redesign Phase 4d): what a turn of a rollout record
+# teaches. A branch record is the source's turns up to the root (prefix), the
+# forced turn, and the continuation.
+#   ordinary  trunk turn or continuation turn: V, Q+ and the policy
+#   prefix    scored and trained on with its own rollout: nothing a second time
+#   forced    an action the policy did not choose: Q+ and the policy, never V
+ROLE_ORDINARY = 0
+ROLE_PREFIX = 1
+ROLE_FORCED = 2
+
 
 # Action-level ARM: per-decision-point metadata (one ALFWorld decision per turn).
 class DecisionPoint(msgspec.Struct, array_like=True, gc=False, omit_defaults=True):
@@ -23,6 +33,9 @@ class DecisionPoint(msgspec.Struct, array_like=True, gc=False, omit_defaults=Tru
     executed_action_idx: int
     # π̂(a*|o), the RBMC marginal. Reserved here; populated in Phase 4. None until then.
     pi_hat: float | None = None
+    # Online branching: ROLE_ORDINARY / ROLE_PREFIX / ROLE_FORCED. Trailing default,
+    # so it stays off the wire for every ordinary turn and old payloads decode.
+    role: int = 0
 
 
 # Orchestrator -> Packer
