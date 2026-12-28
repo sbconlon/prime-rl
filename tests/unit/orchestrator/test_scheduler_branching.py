@@ -258,11 +258,15 @@ def test_a_slow_branch_is_waited_for_and_early_trunks_are_held(tmp_path, monkeyp
         batch1 = await sched.generate_batch(1)
         held = sum(len(g) for g in sched.held_groups)
         trunk_count = sched._trunk_rollout_count()
+        accepted_by_1 = sum(len(g) for g in sched.buffer.updated)
         batch2 = await sched.generate_batch(2)
         await sched.stop()
-        return batch1, held, trunk_count, batch2
+        return batch0, batch1, held, trunk_count, batch2, accepted_by_1
 
-    batch1, held, trunk_count, batch2 = _run(go())
+    batch0, batch1, held, trunk_count, batch2, accepted_by_1 = _run(go())
+    # every trunk that entered a batch through the buffer is in that batch:
+    # while the slow branch ran, no trunk was accepted beyond the places left
+    assert accepted_by_1 == sum(not is_branch(r) for r in batch0 + batch1)
     # the slow branch is in its batch, and the batch did not fill up with trunks meanwhile
     assert "s0-j7" in {branch_job_id(r) for r in batch1}
     assert sum(is_branch(r) for r in batch1) == 8 and len(batch1) == 16

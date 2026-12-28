@@ -138,6 +138,10 @@ def test_prefix_turns_are_not_candidates_and_the_root_knows_its_sources_action()
     )
     cands, tried = candidates_from([branch], max_turns=15)
     assert [c.step_idx for c in cands] == [2, 3]
+    # the role decides, not the missing values: a prefix turn that carries
+    # values (it should not) is still not a candidate
+    branch.turns[1] = _turn(1, "b", [0.0, 0.0, 0.9, 0.0], role=ROLE_PREFIX)
+    assert [c.step_idx for c in candidates_from([branch], max_turns=15)[0]] == [2, 3]
     assert all(c.depth == 1 for c in cands)
     root = cands[0]
     assert root.state_key == ("g0", ("a", "b"))
