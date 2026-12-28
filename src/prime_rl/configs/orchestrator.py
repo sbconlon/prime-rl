@@ -537,6 +537,54 @@ class ProbeConfig(BaseConfig):
     ] = False
 
 
+class BranchingConfig(BaseConfig):
+    """Online branching (plan/arm-redesign Phase 4).
+
+    After a step's rollouts are scored the orchestrator picks states from them;
+    in the next step a branch replays the game to each chosen state, plays one
+    forced action with reasoning in front of it, and lets the policy play on.
+    The forced action teaches Q+ and the policy, never V; the continuation is
+    ordinary on-policy data; the trunk stays pure policy. Off by default: the
+    loop is then exactly today's.
+    """
+
+    enabled: Annotated[bool, Field(description="Play branches beside trunks.")] = False
+
+    share: Annotated[
+        float,
+        Field(ge=0.0, le=1.0, description="Share of a step's places taken by branches (D-13: one half)."),
+    ] = 0.5
+
+    explore_share: Annotated[
+        float,
+        Field(
+            ge=0.0,
+            le=1.0,
+            description=(
+                "Share of branches at a uniformly drawn state with a uniformly drawn untried action. "
+                "The others pick a state by the push it is about to get and force an action drawn from pi_RM."
+            ),
+        ),
+    ] = 0.25
+
+    max_age_steps: Annotated[
+        int,
+        Field(ge=1, description="A branch planned more than this many steps ago is dropped, not played."),
+    ] = 1
+
+    seed: Annotated[int, Field(description="Seed of the planner's random stream.")] = 0
+
+    anchor: Annotated[
+        float,
+        Field(gt=0.0, description="Anchor used by the planner only when the Advantage Server reports none."),
+    ] = 0.3
+
+    output_subdir: Annotated[
+        str,
+        Field(description="Subdirectory of the run's output_dir that receives the pair records."),
+    ] = "branches"
+
+
 class CheckpointConfig(BaseConfig):
     """Configures checkpointing the orchestrator."""
 
@@ -919,6 +967,9 @@ class OrchestratorConfig(BaseConfig):
     # sibling of eval/val; None (default) disables the probe block entirely.
     probe: ProbeConfig | None = None
 
+    # Online branching (plan/arm-redesign Phase 4). Disabled by default.
+    branching: BranchingConfig = BranchingConfig()
+
     # Data buffer configuration
     buffer: BufferConfig = BufferConfig()
 
@@ -1232,6 +1283,30 @@ class OrchestratorConfig(BaseConfig):
             if self.prime_monitor:
                 self.prime_monitor.log_extras = None
 
+        return self
+
+    @model_validator(mode="after")
+    def validate_branching_config(self):
+        """plan/arm-redesign Phase 4: what a run with branches needs."""
+        if not self.branching.enabled:
+            return self
+        if self.algorithm != "arm":
+            raise ValueError("branching.enabled needs algorithm = 'arm' (branches are chosen with Q+ and V)")
+        if self.token_batch_size is not None or self.batch_size is None:
+            raise ValueError("branching.enabled needs batch_size (rollout-based batching)")
+        places = int(round(self.branching.share * self.batch_size))
+        inflight = self.max_inflight_rollouts if self.max_inflight_rollouts is not None else self.batch_size
+        if inflight - places < self.rollouts_per_example:
+            raise ValueError(
+                f"branching: {places} of {inflight} in-flight places are held for branches, which leaves "
+                f"fewer than one trunk group (rollouts_per_example = {self.rollouts_per_example})"
+            )
+        for env in self.env:
+            if env.args.get("branch_mode") is not True:
+                raise ValueError(
+                    f"branching.enabled needs args.branch_mode = true on the training env {env.resolved_name!r} "
+                    "(the env's seeded entry builds the forced step)"
+                )
         return self
 
     @model_validator(mode="after")

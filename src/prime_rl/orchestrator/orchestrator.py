@@ -20,6 +20,7 @@ from prime_rl.orchestrator.trajectories import (
     pretokenize_rollout_trajectory,
 )
 from prime_rl.orchestrator.advantage_server_client import AdvantageServerClient
+from prime_rl.orchestrator.branching import BranchingRuntime
 from prime_rl.transport import TrainingBatch, TrainingSample, setup_training_batch_sender
 from prime_rl.transport.advantage_batch import setup_advantage_training_batch_sender
 from prime_rl.transport.types import AdvantageTrainingBatch
@@ -394,6 +395,21 @@ async def orchestrate(config: OrchestratorConfig):
         logger.success("Advantage Server ready")
 
     # training-probe (Phase 3): one runner for the whole run; rounds are gated in the loop.
+    # Online branching (plan/arm-redesign Phase 4). None: today's loop.
+    branching = None
+    if config.branching.enabled:
+        max_turns_arg = config.env[0].args.get("max_turns") if config.env else None
+        branching = BranchingRuntime(
+            config.branching,
+            config.output_dir,
+            batch_size=config.batch_size,
+            max_turns=int(max_turns_arg) if max_turns_arg is not None else None,
+        )
+        logger.info(
+            f"Online branching on: {branching.places} of {config.batch_size} places per step, "
+            f"explore share {config.branching.explore_share}, pair records in {branching.dir}"
+        )
+
     probe_runner = None
     if config.probe:
         if advantage_server_client is None:
@@ -682,6 +698,12 @@ async def orchestrate(config: OrchestratorConfig):
                     f"VLM offloaded {num_offloaded} unique images to disk in {time.perf_counter() - offload_start:.2f}s"
                 )
 
+        # Online branching: join each finished branch to its job and put the
+        # source's turns back in front of it (the filters skip those turns).
+        branch_jobs = [None] * len(train_rollouts)
+        if branching is not None:
+            branch_jobs = branching.begin_step(train_rollouts, scheduler.pop_played_branch_jobs())
+
         # Apply rollout filters (zeros reward/mask for degenerate generations)
         filter_metrics = apply_filters(rollout_filters, train_rollouts)
 
@@ -691,12 +713,17 @@ async def orchestrate(config: OrchestratorConfig):
         num_unique_examples = len(set(example_ids))
         rewards = [r["reward"] for r in train_rollouts]
         completion_lens = [get_completion_len(r) for r in train_rollouts]
-        advantages = compute_advantages(
-            rewards,
-            completion_lens,
-            config.rollouts_per_example,
-            config.advantage,
-        )
+        if branching is not None:
+            # The per-problem baseline needs whole trunk groups; ARM does not
+            # read it (the Advantage Server sets every advantage).
+            advantages = [0.0] * len(train_rollouts)
+        else:
+            advantages = compute_advantages(
+                rewards,
+                completion_lens,
+                config.rollouts_per_example,
+                config.advantage,
+            )
 
         # Convert rollouts to training samples
         parallel_preprocess_start = time.perf_counter()
@@ -777,10 +804,15 @@ async def orchestrate(config: OrchestratorConfig):
         rollout_samples_per_rollout: list[int] = []
         num_prefill_tokens = 0
         num_decode_tokens = 0
-        for rollout, advantage, samples in zip(train_rollouts, advantages, results):
+        for rollout_idx, (rollout, advantage, samples) in enumerate(zip(train_rollouts, advantages, results)):
             rollout_prefill_tokens = 0
             rollout_decode_tokens = 0
             if samples is not None:
+                # Online branching: a branch record's samples that hold only
+                # the source's turns go to neither the server nor the trainers.
+                all_samples = samples
+                if branching is not None:
+                    samples = branching.samples_to_score(rollout_idx, samples)
                 # Phase 6: for ppo/arm, replace samples with Advantage Server outputs
                 # (one HTTP call per rollout, all of its samples sent jointly so the
                 # GAE / regret-matching recursion can span fragment boundaries).
@@ -789,12 +821,24 @@ async def orchestrate(config: OrchestratorConfig):
                 if config.algorithm in ("ppo", "arm") and advantage_server_client is not None:
                     episodic_reward = float(rollout["reward"])
                     is_terminal = not bool(rollout.get("is_truncated", False))
-                    paired = await advantage_server_client.compute_advantages_and_targets(
-                        samples=samples,
-                        episodic_reward=episodic_reward,
-                        is_terminal=is_terminal,
-                        algorithm=config.algorithm,
-                    )
+                    if branching is not None:
+                        # the same call with the per-decision-point vectors: the
+                        # planner picks the next step's branches from them
+                        scored = await advantage_server_client.compute_with_diagnostics(
+                            samples=samples,
+                            episodic_reward=episodic_reward,
+                            is_terminal=is_terminal,
+                            algorithm=config.algorithm,
+                        )
+                        paired = scored.paired
+                        branching.add_scored(rollout_idx, rollout, all_samples, scored.diagnostics)
+                    else:
+                        paired = await advantage_server_client.compute_advantages_and_targets(
+                            samples=samples,
+                            episodic_reward=episodic_reward,
+                            is_terminal=is_terminal,
+                            algorithm=config.algorithm,
+                        )
                     samples = [pair[0] for pair in paired]
                     advantage_examples.extend(pair[1] for pair in paired)
 
@@ -860,6 +904,13 @@ async def orchestrate(config: OrchestratorConfig):
                 f"Sent AdvantageTrainingBatch with {len(advantage_examples)} samples (step={progress.step})"
             )
 
+        # Online branching: close the pairs of this step's branches, then plan
+        # the next step's from the records just scored and start them.
+        branch_metrics: dict[str, float] = {}
+        if branching is not None:
+            new_jobs, branch_metrics = branching.end_step(progress.step)
+            await scheduler.enqueue_branch_jobs(new_jobs)
+
         # Await and process val results
         await val_task
         val_outputs = val_task.result()
@@ -881,8 +932,14 @@ async def orchestrate(config: OrchestratorConfig):
                 "num_turns": [len(rollout["trajectory"]) for rollout in train_rollouts],
                 "generation_ms": [rollout["timing"]["generation_ms"] for rollout in train_rollouts],
                 "scoring_ms": [rollout["timing"]["scoring_ms"] for rollout in train_rollouts],
+                "is_branch": [job is not None for job in branch_jobs],
             }
         )
+        # A branch starts with an action the policy did not choose, so its
+        # reward is lower by construction: every reward number below reads
+        # trunks only (all rows when branching is off).
+        reward_df = results_df[~results_df.is_branch]
+        branch_df = results_df[results_df.is_branch]
 
         # Separate DataFrame for env reward function metrics to avoid column name collisions
         metrics_df = pd.DataFrame([rollout["metrics"] for rollout in train_rollouts])
@@ -914,8 +971,9 @@ async def orchestrate(config: OrchestratorConfig):
 
         # Group by example_id to average across rollouts within each problem
         by_example = results_df.groupby("example_id")
+        reward_by_example = reward_df.groupby("example_id")
 
-        solve_none, solve_all, effective_batch_size = compute_solve_rates(results_df)
+        solve_none, solve_all, effective_batch_size = compute_solve_rates(reward_df)
         to_log = {
             # Progress metrics
             "progress/tokens": num_tokens,
@@ -960,9 +1018,9 @@ async def orchestrate(config: OrchestratorConfig):
             "scoring_ms/all/max": by_example.scoring_ms.mean().max(),
             "scoring_ms/all/min": by_example.scoring_ms.mean().min(),
             # Train reward
-            "reward/all/mean": by_example.reward.mean().mean(),
-            "reward/all/max": by_example.reward.mean().max(),
-            "reward/all/min": by_example.reward.mean().min(),
+            "reward/all/mean": reward_by_example.reward.mean().mean(),
+            "reward/all/max": reward_by_example.reward.mean().max(),
+            "reward/all/min": reward_by_example.reward.mean().min(),
             "sampling/temperature": temperature,
             # Solve / batch metrics
             "solve_none/all": solve_none,
@@ -983,6 +1041,8 @@ async def orchestrate(config: OrchestratorConfig):
             **event_loop_lag_monitor.get_metrics(),
             # Rollout filter metrics
             **filter_metrics,
+            # Online branching (empty when it is off)
+            **branch_metrics,
             # W&B axis
             "step": progress.step,
         }
@@ -1005,10 +1065,12 @@ async def orchestrate(config: OrchestratorConfig):
                 to_log[f"{col}/{env}/mean"] = env_by_example[col].mean().mean()
                 to_log[f"{col}/{env}/max"] = env_by_example[col].mean().max()
                 to_log[f"{col}/{env}/min"] = env_by_example[col].mean().min()
-            to_log[f"reward/{env}/mean"] = env_by_example.reward.mean().mean()
-            to_log[f"reward/{env}/max"] = env_by_example.reward.mean().max()
-            to_log[f"reward/{env}/min"] = env_by_example.reward.mean().min()
-            solve_none, solve_all, effective_batch_size = compute_solve_rates(env_df)
+            env_reward_df = env_df[~env_df.is_branch]
+            env_reward_by_example = env_reward_df.groupby("example_id")
+            to_log[f"reward/{env}/mean"] = env_reward_by_example.reward.mean().mean()
+            to_log[f"reward/{env}/max"] = env_reward_by_example.reward.mean().max()
+            to_log[f"reward/{env}/min"] = env_reward_by_example.reward.mean().min()
+            solve_none, solve_all, effective_batch_size = compute_solve_rates(env_reward_df)
             to_log[f"solve_none/{env}"] = solve_none
             to_log[f"solve_all/{env}"] = solve_all
             to_log[f"effective_batch_size/{env}"] = effective_batch_size
@@ -1020,6 +1082,12 @@ async def orchestrate(config: OrchestratorConfig):
             env_metrics_df = metrics_df.loc[env_df.index]
             for metric in metrics_df.columns:
                 to_log[f"metrics/{env}/{metric}"] = env_metrics_df.groupby(env_df["example_id"])[metric].mean().mean()
+
+        if branching is not None:
+            to_log["reward/trunk"] = reward_df.reward.mean()
+            if len(branch_df):
+                to_log["reward/branch"] = branch_df.reward.mean()
+                to_log["num_turns/branch/mean"] = branch_df.num_turns.mean()
 
         # Optionally, add val metrics
         if val_results_df is not None:
@@ -1049,12 +1117,19 @@ async def orchestrate(config: OrchestratorConfig):
             step=progress.step,
         )
 
-        reward_mean = by_example.reward.mean().mean()
+        reward_mean = reward_by_example.reward.mean().mean()
         val_reward_str = ""
         if val_results_df is not None:
             val_reward_mean = val_results_df.groupby("example_id").reward.mean().mean()
             val_reward_str = f" Val. Reward: {val_reward_mean:.4f} |"
         step_message = f"Step {progress.step} | Time: {step_time:.2f}s | Reward: {reward_mean:.4f} |{val_reward_str} Seq. Length: {by_example.seq_len.mean().mean():.1f} tokens/sample | Async Level: {scheduler.async_level} | Max. Off-Policy Level: {scheduler.max_off_policy_level}"
+        if branching is not None:
+            # appended, so readers of today's line still match it as a prefix
+            branch_reward = f"{branch_df.reward.mean():.4f}" if len(branch_df) else "n/a"
+            step_message += (
+                f" | Trunks: {len(reward_df)} | Branches: {len(branch_df)} | Branch Reward: {branch_reward}"
+                f" | Planned: {int(branch_metrics.get('branch/planned', 0))}"
+            )
         logger.success(step_message)
 
         # Increment step

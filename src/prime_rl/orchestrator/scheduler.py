@@ -10,6 +10,7 @@ import verifiers as vf
 from aiolimiter import AsyncLimiter
 
 from prime_rl.configs.orchestrator import OrchestratorConfig
+from prime_rl.orchestrator.branching import BranchJob
 from prime_rl.orchestrator.buffer import Buffer
 from prime_rl.orchestrator.utils import get_sampling_args
 from prime_rl.orchestrator.vf_utils import get_seq_len, run_rollout
@@ -32,6 +33,9 @@ class InflightRolloutInfo(NamedTuple):
     client_config: vf.ClientConfig
     task: str
     group_id: int | None = None
+    # Online branching: set for a branch rollout (a group of its own, outside
+    # the group table); None for every trunk rollout.
+    branch_job_id: str | None = None
 
 
 @dataclass
@@ -122,6 +126,21 @@ class Scheduler:
         self.total_rollouts_by_task: dict[str, int] = defaultdict(int)
         self.last_batch_generation_time = 0.0
 
+        # Online branching (plan/arm-redesign Phase 4a). None: today's loop.
+        branching = getattr(config, "branching", None)
+        self.branching = branching if (branching is not None and branching.enabled) else None
+        # places of a batch (and of the in-flight set) held for branches
+        self.branch_places = int(round(branching.share * self.batch_size)) if self.branching is not None else 0
+        # branch jobs in flight, by job id
+        self.branch_jobs: dict[str, BranchJob] = {}
+        # jobs of the branches in the batch generate_batch returned last
+        self.branch_played: dict[str, BranchJob] = {}
+        # trunk groups that finished while their batch was already full
+        self.held_groups: list[list[vf.RolloutOutput]] = []
+        self.branch_counts: Counter = Counter()
+        # trunk rollouts the batch being collected still needs (0 between batches)
+        self._trunk_need = 0
+
     @property
     def uses_token_batching(self) -> bool:
         return self.token_batch_size is not None
@@ -154,6 +173,7 @@ class Scheduler:
         await safe_cancel_all(list(self.inflight_requests))
         self.inflight_requests.clear()
         self.groups.clear()
+        getattr(self, "branch_jobs", {}).clear()
         self.cancelled_rollouts_count += count
 
     @staticmethod
@@ -233,12 +253,248 @@ class Scheduler:
                 await self.schedule_rollout(group_id=group_id)
                 return True
 
+        if self._branching_on:
+            # Trunks beyond what the batch being collected needs are for the
+            # next batch, whose branch places must stay free until its
+            # branches are planned.
+            cap = self._trunk_need + (self.max_inflight_rollouts - self.branch_places)
+            if self._trunk_rollout_count() + self.rollouts_per_example > cap:
+                return False
+
         example = self.buffer.sample_examples(n=1)[0]
         group_id = self.next_group_id
         self.next_group_id += 1
         self.groups[group_id] = GroupState(example=example, rollouts_to_schedule=self.rollouts_per_example)
         await self.schedule_rollout(group_id=group_id)
         return True
+
+    # ------------------------------------------------------------------
+    # Online branching (plan/arm-redesign Phase 4a)
+    # ------------------------------------------------------------------
+
+    @property
+    def _branching_on(self) -> bool:
+        return getattr(self, "branching", None) is not None
+
+    def _branch_inflight_count(self) -> int:
+        return sum(1 for info in self.inflight_requests.values() if info.branch_job_id is not None)
+
+    def _trunk_rollout_count(self) -> int:
+        """Trunk rollouts that exist or are committed: in flight, still to be
+        scheduled in their group, finished in an unfinished group, or held."""
+        inflight = sum(1 for info in self.inflight_requests.values() if info.branch_job_id is None)
+        pending = sum(g.rollouts_to_schedule + len(g.completed_rollouts) for g in self.groups.values())
+        held = sum(len(g) for g in self.held_groups)
+        return inflight + pending + held
+
+    async def enqueue_branch_jobs(self, jobs: list[BranchJob]) -> None:
+        """Start the branches planned from the step that was just scored. They
+        run beside the trunks already in flight and land in the next batch. Jobs
+        beyond the places held for branches are dropped and counted."""
+        if not self._branching_on:
+            return
+        self.branch_counts["queued"] += len(jobs)
+        room = max(0, self.branch_places - self._branch_inflight_count())
+        for job in jobs[:room]:
+            await self._schedule_branch(job)
+        self.branch_counts["dropped_overflow"] += max(0, len(jobs) - room)
+
+    async def _schedule_branch(self, job: BranchJob) -> None:
+        """A branch is a rollout whose example carries the seed in info."""
+        if self.rate_limiter:
+            await self.rate_limiter.acquire()
+        client_config = await self._select_least_loaded_client()
+        task_name = job.example["task"]
+        run_rollout_task = asyncio.create_task(
+            run_rollout(
+                env=self.env,
+                client=client_config,
+                example=job.example,
+                model_name=self.model_name,
+                sampling_args=self.sampling_args,
+                max_retries=self.max_retries_by_task.get(task_name, 0),
+            )
+        )
+        self.inflight_requests[run_rollout_task] = InflightRolloutInfo(
+            off_policy_steps=0,
+            client_config=client_config,
+            task=task_name,
+            group_id=None,
+            branch_job_id=job.job_id,
+        )
+        self.branch_jobs[job.job_id] = job
+
+    def pop_played_branch_jobs(self) -> dict[str, BranchJob]:
+        """The jobs of the branches in the batch generate_batch returned last."""
+        played, self.branch_played = self.branch_played, {}
+        return played
+
+    def _finish_branch_task(self, finished_task: asyncio.Task, info: InflightRolloutInfo) -> vf.RolloutOutput | None:
+        """A finished branch rollout, or None when it failed. A failed branch is
+        not retried: its place goes back to the trunks."""
+        job = self.branch_jobs.pop(info.branch_job_id, None)
+        if job is None:
+            return None
+        try:
+            rollout = finished_task.result()
+        except asyncio.CancelledError:
+            self.branch_counts["failed"] += 1
+            self.branch_counts["failed/other"] += 1
+            return None
+        except Exception as e:  # noqa: BLE001
+            self.logger.warning(f"Branch {job.job_id} failed: {e}")
+            self.branch_counts["failed"] += 1
+            self.branch_counts["failed/other"] += 1
+            return None
+        error = rollout["error"]
+        if error is not None or len(rollout["trajectory"]) == 0:
+            text = str((error or {}).get("error_chain_repr") or error or "empty trajectory")
+            if "replay invariant" in text:
+                reason = "replay"
+            elif "no forced step" in text:
+                reason = "no_step"
+            else:
+                reason = "other"
+            self.branch_counts["failed"] += 1
+            self.branch_counts[f"failed/{reason}"] += 1
+            self.logger.warning(f"Branch {job.job_id} failed ({reason}): {text[:300]}")
+            return None
+        self.branch_played[job.job_id] = job
+        self.branch_counts["played"] += 1
+        return rollout
+
+    async def _finish_trunk_task(
+        self, finished_task: asyncio.Task, rollout_info: InflightRolloutInfo
+    ) -> list[vf.RolloutOutput] | None:
+        """The trunk half of generate_batch's loop body: one finished trunk
+        rollout. Returns its group's rollouts once the group is complete."""
+        group_id = rollout_info.group_id
+        try:
+            group = self.groups.get(group_id)
+            if group is None:
+                return None
+            rollout = finished_task.result()
+
+            task = rollout_info.task
+            self.total_rollouts_by_task[task] += 1
+            should_reschedule = False
+            if len(rollout["trajectory"]) == 0:
+                self.empty_rollouts_by_task[task] += 1
+                should_reschedule = True
+                self.logger.warning(
+                    f"Empty trajectory in group {group_id} ({task}), re-scheduling "
+                    f"({len(group.completed_rollouts)}/{self.rollouts_per_example} complete)"
+                )
+            if rollout["error"] is not None:
+                self.errored_rollouts_by_task[task] += 1
+                should_reschedule = True
+                self.logger.warning(
+                    f"Rollout error in group {group_id} ({task}), re-scheduling "
+                    f"({len(group.completed_rollouts)}/{self.rollouts_per_example} complete): "
+                    f"{rollout['error']['error_chain_repr']}"
+                )
+            if should_reschedule:
+                group.rollouts_to_schedule += 1
+                return None
+
+            group.completed_rollouts.append(rollout)
+            if len(group.completed_rollouts) < self.rollouts_per_example:
+                return None
+            completed_rollouts = self.groups.pop(group_id).completed_rollouts
+            return await self._score_group_if_deferred(completed_rollouts)
+        except asyncio.CancelledError:
+            if group_id is not None:
+                await self.drop_group(group_id)
+            return None
+        except Exception as e:  # noqa: BLE001
+            self.logger.warning(f"Rollout failed: {e}")
+            if group_id is not None:
+                await self.drop_group(group_id)
+            return None
+
+    def _accept_group(self, completed_rollouts: list[vf.RolloutOutput]) -> list[vf.RolloutOutput]:
+        """A finished trunk group enters the batch through the buffer, as today.
+        Branches never do: the buffer's curriculum statistics read trunks only."""
+        self.buffer.update(completed_rollouts)
+        return self.buffer.sample_rollouts(n=self.rollouts_per_example)
+
+    async def _collect_batch_with_branches(self, step: int, batch_start_time: float) -> list[vf.RolloutOutput]:
+        """generate_batch's collection loop with branches in the batch.
+
+        The batch holds the branches planned from the previous step (all of
+        them: the loop waits for each to finish or fail) and trunks for the
+        places that are left. A trunk group that finishes when its batch is full
+        is held for the next one.
+        """
+        assert self.batch_size is not None and self.branching is not None
+        max_age = self.branching.max_age_steps
+        for task, info in list(self.inflight_requests.items()):
+            if info.branch_job_id is None:
+                continue
+            job = self.branch_jobs.get(info.branch_job_id)
+            if job is None or step - job.planned_step > max_age:
+                # planned too long ago: not played
+                self.inflight_requests.pop(task, None)
+                self.branch_jobs.pop(info.branch_job_id, None)
+                await safe_cancel(task)
+                self.branch_counts["dropped_stale"] += 1
+
+        self.branch_played = {}
+        branches: list[vf.RolloutOutput] = []
+        trunks: list[vf.RolloutOutput] = []
+        pbar = ProgressTracker(
+            total=self.batch_size, desc="Generating rollouts (train)", json_logging=self.json_logging, step=step
+        )
+
+        def trunk_quota() -> int:
+            return self.batch_size - len(branches) - self._branch_inflight_count()
+
+        while True:
+            while self.held_groups and len(trunks) < trunk_quota():
+                accepted = self._accept_group(self.held_groups.pop(0))
+                trunks.extend(accepted)
+                pbar.update(len(accepted))
+            self._trunk_need = max(0, trunk_quota() - len(trunks))
+            if self._trunk_need == 0 and self._branch_inflight_count() == 0:
+                break
+
+            await self._fill_inflight_requests()
+            inflight_tasks = list(self.inflight_requests.keys())
+            if not inflight_tasks:
+                raise RuntimeError("no rollout in flight while the batch still needs trunks")
+            finished_tasks, _ = await asyncio.wait(inflight_tasks, return_when=asyncio.FIRST_COMPLETED)
+            await self.checkpoint_ready.wait()
+
+            for finished_task in finished_tasks:
+                rollout_info = self.inflight_requests.pop(finished_task, None)
+                if rollout_info is None:
+                    continue
+                if rollout_info.branch_job_id is not None:
+                    rollout = self._finish_branch_task(finished_task, rollout_info)
+                    if rollout is not None:
+                        branches.append(rollout)
+                        pbar.update(1)
+                    continue
+                completed = await self._finish_trunk_task(finished_task, rollout_info)
+                if completed is None:
+                    continue
+                if len(trunks) < trunk_quota():
+                    accepted = self._accept_group(completed)
+                    trunks.extend(accepted)
+                    pbar.update(len(accepted))
+                else:
+                    self.held_groups.append(completed)
+
+        self._trunk_need = 0
+        await self._fill_inflight_requests()
+
+        # branches first, so a group that overshoots the batch loses a trunk
+        batch_rollouts = (branches + trunks)[: self.batch_size]
+        self.branch_counts["batch_branches"] = len(branches)
+        self.branch_counts["batch_trunks"] = len(batch_rollouts) - len(branches)
+        pbar.close()
+        self.last_batch_generation_time = time.perf_counter() - batch_start_time
+        return batch_rollouts
 
     async def _fill_inflight_requests(self) -> None:
         while await self._schedule_next_request():
@@ -379,6 +635,9 @@ class Scheduler:
             self.checkpoint_ready.set()
 
         batch_start_time = time.perf_counter()
+
+        if self._branching_on:
+            return await self._collect_batch_with_branches(step, batch_start_time)
 
         self.logger.debug("Starting to generate batch rollouts")
 
@@ -528,6 +787,22 @@ class Scheduler:
             metrics[f"off_policy_level/{task}/max"] = max(steps)
             metrics[f"off_policy_level/{task}/mean"] = sum(steps) / len(steps)
             metrics[f"off_policy_level/{task}/min"] = min(steps)
+        if self._branching_on:
+            for key in (
+                "queued",
+                "played",
+                "failed",
+                "failed/replay",
+                "failed/no_step",
+                "failed/other",
+                "dropped_stale",
+                "dropped_overflow",
+                "batch_branches",
+                "batch_trunks",
+            ):
+                metrics[f"branch/{key}"] = float(self.branch_counts.get(key, 0))
+            metrics["branch/held_trunk_rollouts"] = float(sum(len(g) for g in self.held_groups))
+            self.branch_counts.clear()
         self.cancelled_rollouts_count = 0
         self.empty_rollouts_by_task.clear()
         self.errored_rollouts_by_task.clear()
